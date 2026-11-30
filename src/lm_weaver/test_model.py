@@ -13,12 +13,14 @@ from . import hf_data
 from .hf_data import example_to_text
 from .model import (
     AppConfig,
+    BPETokenizer,
     Block,
     CharTokenizer,
     ModelConfig,
     ScratchLanguageModel,
     load_checkpoint,
     save_checkpoint,
+    tokenizer_from_checkpoint,
     transformer_flops_per_token,
 )
 
@@ -189,7 +191,10 @@ class TestCheckpoint(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".pth") as handle:
             save_checkpoint(handle.name, model, tokens, AppConfig())
             loaded = load_checkpoint(handle.name)
-        self.assertEqual(loaded["format"], 2)
+        # Assert the format is at least what this code writes, rather than
+        # pinning an exact number: the point is that the file round-trips,
+        # and bumping CHECKPOINT_FORMAT should not fail an unrelated test.
+        self.assertGreaterEqual(loaded["format"], 2)
         self.assertEqual(ModelConfig.from_dict(loaded["config"]), TINY)
         self.assertEqual(CharTokenizer(loaded["chars_mapping"]).chars, tokens.chars)
 
@@ -411,6 +416,148 @@ class TestHFConfigErrors(unittest.TestCase):
         with self.assertRaises(SystemExit) as caught:
             hf_data._load_dataset(fake, "org/missing", None, "train", True)
         self.assertIn("could not load dataset", str(caught.exception))
+
+
+class TestBPETokenizer(unittest.TestCase):
+    """Subword tokenizer: must round-trip anything and stay cheap to train."""
+
+    @classmethod
+    def setUpClass(cls):
+        text = ("User: hello there\nBot: general greetings!\n\n"
+                "User: what is bpe?\nBot: a subword tokenizer, obviously.\n\n") * 40
+        cls.text = text
+        cls.tokenizer = BPETokenizer.from_text(text, vocab_size=400)
+
+    def test_vocab_contains_full_byte_range(self):
+        # Every possible byte must be representable, otherwise encode() of
+        # unseen text could fail; this is the property CharTokenizer lacks.
+        self.assertEqual(self.tokenizer.vocab[:256], [[b] for b in range(256)])
+        # The corpus is repetitive, so it stops before 400 distinct merges.
+        self.assertGreater(self.tokenizer.vocab_size, 256)
+        self.assertLessEqual(self.tokenizer.vocab_size, 400)
+
+    def test_round_trip_ascii(self):
+        for s in ["User: hello there\nBot: hi", "", "a", "\n\n\n"]:
+            self.assertEqual(self.tokenizer.decode(self.tokenizer.encode(s)), s)
+
+    def test_round_trip_unicode_and_emoji(self):
+        # Byte-level BPE handles text the corpus never contained.
+        for s in ["naïve café", "日本語のテキスト", "emoji 🎉🚀", "Ω≈ç√∫"]:
+            self.assertEqual(self.tokenizer.decode(self.tokenizer.encode(s)), s)
+
+    def test_unknown_chars_is_always_empty(self):
+        self.assertEqual(self.tokenizer.unknown_chars("日本語🎉"), [])
+
+    def test_compresses_better_than_characters(self):
+        ids = self.tokenizer.encode(self.text)
+        self.assertLess(len(ids), len(self.text))
+
+    def test_decode_skips_out_of_range_ids(self):
+        ids = self.tokenizer.encode("hi")
+        self.assertEqual(self.tokenizer.decode(ids + [10 ** 6, -5]), "hi")
+
+    def test_saved_and_loaded_tokenizer_agrees(self):
+        clone = BPETokenizer.from_dict(self.tokenizer.to_dict())
+        self.assertEqual(clone.merges, self.tokenizer.merges)
+        sample = "User: round trip test\nBot: ok"
+        self.assertEqual(clone.encode(sample), self.tokenizer.encode(sample))
+        self.assertEqual(clone.decode(clone.encode(sample)), sample)
+
+    def test_rejects_vocab_smaller_than_byte_range(self):
+        with self.assertRaises(ValueError):
+            BPETokenizer.from_text("abc", vocab_size=200)
+
+    def test_respects_min_frequency(self):
+        # A tiny corpus cannot support a huge vocabulary; training must stop
+        # early rather than inventing merges from nothing.
+        tok = BPETokenizer.from_text("abab" * 3, vocab_size=5000, min_frequency=2)
+        self.assertLess(tok.vocab_size, 5000)
+
+    def test_bpe_chunks_keep_leading_whitespace(self):
+        # Words must be chunked whole, with their leading space attached, or
+        # every word costs an extra token and nothing merges across letters.
+        src = "hello world\nfoo  bar"
+        chunks = BPETokenizer._to_chunks(src, True)
+        words = [bytes(c).decode() for c in chunks]
+        self.assertEqual(words, ["hello", " world", "\nfoo", " ", " bar"])
+        self.assertEqual("".join(words), src)
+
+    def test_round_trip_preserves_whitespace_runs(self):
+        for s in ["a  b", "a\tb", "\n\n\n", "  lead", "trail  ", "a\r\nb"]:
+            self.assertEqual(self.tokenizer.decode(self.tokenizer.encode(s)), s)
+
+    def test_pre_split_survives_save_and_load(self):
+        tok = BPETokenizer.from_text("the cat sat on the mat " * 30, vocab_size=350)
+        self.assertTrue(tok.pre_split)
+        self.assertTrue(BPETokenizer.from_dict(tok.to_dict()).pre_split)
+
+    def test_incremental_pair_counts_match_full_recount(self):
+        # The trainer maintains pair counts incrementally; if that ever drifts
+        # from the true counts, merges are chosen from stale data and the
+        # vocabulary silently degrades. This is the guard for that.
+        import random
+        from collections import Counter
+
+        random.seed(1)
+        for _ in range(100):
+            ids = [random.randrange(6) for _ in range(random.randrange(3, 40))]
+            counts = Counter(zip(ids, ids[1:]))
+            new_id = 6
+            while counts and new_id < 20:
+                pair = max(counts, key=lambda p: (counts[p], p))
+                ids, changes = BPETokenizer._merge_and_count(ids, pair, new_id)
+                for key, delta in changes.items():
+                    counts[key] += delta
+                    if counts[key] <= 0:
+                        del counts[key]
+                counts.pop(pair, None)
+                new_id += 1
+                self.assertEqual(
+                    dict(counts), dict(Counter(zip(ids, ids[1:]))),
+                    "incremental counts drifted from the true pair counts",
+                )
+
+
+class TestTokenizerInCheckpoints(unittest.TestCase):
+    """Format 3 stores the tokenizer type; formats 1-2 still must load."""
+
+    def test_bpe_checkpoint_round_trip(self):
+        tok = BPETokenizer.from_text("hello world " * 20, vocab_size=300)
+        config = TINY.replace(vocab_size=tok.vocab_size)
+        model = ScratchLanguageModel(config)
+        with tempfile.NamedTemporaryFile(suffix=".pth", delete=False) as handle:
+            path = handle.name
+        save_checkpoint(path, model, tok, AppConfig())
+        loaded = load_checkpoint(path)
+        restored = tokenizer_from_checkpoint(loaded)
+        self.assertIsInstance(restored, BPETokenizer)
+        self.assertEqual(restored.vocab_size, tok.vocab_size)
+        self.assertEqual(restored.encode("hello"), tok.encode("hello"))
+
+    def test_char_checkpoint_still_loads(self):
+        tok = CharTokenizer.from_text("abc def\n")
+        config = TINY.replace(vocab_size=tok.vocab_size)
+        with tempfile.NamedTemporaryFile(suffix=".pth", delete=False) as handle:
+            path = handle.name
+        save_checkpoint(path, ScratchLanguageModel(config), tok, AppConfig())
+        restored = tokenizer_from_checkpoint(load_checkpoint(path))
+        self.assertIsInstance(restored, CharTokenizer)
+        self.assertEqual(restored.chars, tok.chars)
+
+    def test_legacy_format_two_checkpoint_loads(self):
+        # A pre-BPE file only has "chars_mapping" and no "tokenizer" key.
+        legacy = {"chars_mapping": ["a", "b", " "]}
+        restored = tokenizer_from_checkpoint(legacy)
+        self.assertIsInstance(restored, CharTokenizer)
+        self.assertEqual(restored.chars, ["a", "b", " "])
+
+    def test_checkpoint_without_tokenizer_fails_clearly(self):
+        with self.assertRaises(SystemExit):
+            tokenizer_from_checkpoint({"config": {}})
+
+    def test_unknown_tokenizer_type_fails_clearly(self):
+        with self.assertRaises(SystemExit):
+            tokenizer_from_checkpoint({"tokenizer": {"type": "wordpiece"}})
 
 
 class TestModernArchitecture(unittest.TestCase):

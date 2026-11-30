@@ -15,6 +15,7 @@ import torch
 
 from .model import (
     AppConfig,
+    BPETokenizer,
     CharTokenizer,
     ModelConfig,
     ScratchLanguageModel,
@@ -93,6 +94,12 @@ def parse_args():
                         help="'swiglu' is the Llama-style gated MLP")
     modern.add_argument("--qk-norm", action="store_true",
                         help="RMSNorm q/k before attention; needs --fused-attention")
+
+    tok = parser.add_argument_group("tokenizer")
+    tok.add_argument("--tokenizer", choices=["char", "bpe"], default="char",
+                     help="'bpe' learns a subword vocabulary (default: char)")
+    tok.add_argument("--vocab-size", type=int, default=32768,
+                     help="BPE vocabulary size (default 32768, Qwen-scale)")
 
     train = parser.add_argument_group("training")
     train.add_argument("--lr", type=float)
@@ -236,6 +243,21 @@ def get_lr(step, app_config, total_steps):
     return app_config.min_lr + cosine.item() * (app_config.lr - app_config.min_lr)
 
 
+def build_tokenizer(text, kind="char", vocab_size=2048):
+    """Build the tokenizer named by --tokenizer.
+
+    "char" keeps the original one-id-per-character behaviour. "bpe" learns a
+    byte-level vocabulary of `vocab_size` tokens, which is what makes larger
+    models worth training: a 500-character sentence becomes ~120 tokens
+    instead of 500, so the same block_size covers far more text.
+    """
+    if kind == "char":
+        return CharTokenizer.from_text(text)
+    if kind == "bpe":
+        return BPETokenizer.from_text(text, vocab_size=vocab_size)
+    raise SystemExit(f"ERROR: unknown tokenizer {kind!r}")
+
+
 def main():
     args = parse_args()
 
@@ -264,8 +286,11 @@ def main():
     )
     print(f"DATA CONFIGURED! TOTAL ANALYZED CHARS: {len(text):,}")
 
-    tokenizer = CharTokenizer.from_text(text)
+    tokenizer = build_tokenizer(text, args.tokenizer, args.vocab_size)
     model_config = model_config.replace(vocab_size=tokenizer.vocab_size)
+    print(
+        f"TOKENIZER: {type(tokenizer).__name__} | vocab={tokenizer.vocab_size:,}"
+    )
 
     data = torch.tensor(tokenizer.encode(text), dtype=torch.long)
     # Hold out the tail of the corpus: a loss the model never trained on.

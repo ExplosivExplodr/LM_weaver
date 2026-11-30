@@ -6,20 +6,24 @@ trained by one always loads in the other.
 """
 from .model import (
     AppConfig,
+    BPETokenizer,
     CharTokenizer,
     ModelConfig,
     ScratchLanguageModel,
     load_checkpoint,
     save_checkpoint,
+    tokenizer_from_checkpoint,
 )
 
 __all__ = [
     "AppConfig",
+    "BPETokenizer",
     "CharTokenizer",
     "ModelConfig",
     "ScratchLanguageModel",
     "load_checkpoint",
     "save_checkpoint",
+    "tokenizer_from_checkpoint",
 ]
 
 __version__ = "1.0.0"

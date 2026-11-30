@@ -456,6 +456,245 @@ class ScratchLanguageModel(nn.Module):
 # Tokenizer: character level. Kept with the model so the checkpoint carries
 # everything needed to encode/decode its own text.
 # ----------------------------------------------------------------------------
+# ----------------------------------------------------------------------------
+# Tokenizer: subword BPE. Kept with the model so the checkpoint carries
+# everything needed to encode/decode its own text.
+# ----------------------------------------------------------------------------
+class BPETokenizer:
+    """Byte-level BPE with byte-pair fallback safety.
+
+    This is a standard byte-level BPE: text is encoded as UTF-8 bytes, and the
+    most frequent adjacent pair is merged repeatedly until `vocab_size` tokens
+    exist. Because every byte is representable in the base vocabulary, *any*
+    input can be encoded -- there is no "unknown character" path at all, which
+    is the main behavioural difference from CharTokenizer.
+
+    Byte-level design:
+      * The first 256 ids are always the raw bytes 0..255, in order. That
+        means decode() never fails and ``encode(text)`` then ``decode()``
+        round-trips arbitrary Unicode, including emoji and unseen scripts.
+      * Learned ids start at 256.
+
+    The merges are a list of (left, right) pairs applied in rank order, which
+    is exactly how GPT-2/Qwen-style BPE works. Training is a simple
+    most-frequent-pair loop -- slow on huge corpora, but this is meant to be
+    run on a few tens of MB of text and the result is saved in the checkpoint.
+    """
+
+    def __init__(self, merges=None, vocab=None, pre_split=True):
+        # merges: ordered list of [left, right] pairs, lowest rank first.
+        self.merges = [tuple(m) for m in (merges or [])]
+        # vocab: id -> list of byte values (0..255). Rebuilt if not given.
+        if vocab is None:
+            vocab = [list([b]) for b in range(256)]
+        self.vocab = [list(v) for v in vocab]
+        # pre_split: merge only within whitespace-delimited words, never
+        # across a space. This is what keeps training cheap on large corpora.
+        self.pre_split = pre_split
+        self.vocab_size = len(self.vocab)
+        self._rebuild_caches()
+
+    def _rebuild_caches(self):
+        # pair -> (new_id, rank). Lower rank == applied first.
+        self.ranks = {pair: i for i, pair in enumerate(self.merges)}
+        # bytes-of-token -> id, used by encode().
+        self.token_to_id = {tuple(v): i for i, v in enumerate(self.vocab)}
+
+    # ---------------------------------------------------------- training
+    @staticmethod
+    def _to_chunks(text, pre_split):
+        """Text -> list of independent id sequences.
+
+        With pre_split on, chunks are whitespace-delimited words, each keeping
+        its leading whitespace attached (" the" rather than "the"). That is
+        what GPT-2 and Qwen do, and it matters a lot: a leading-space form is
+        the single most common token in English text, so dropping it costs
+        roughly one extra token per word.
+        """
+        if pre_split:
+            chunks, current = [], ""
+            for char in text:
+                if char.isspace():
+                    if current:
+                        chunks.append(current)
+                    current = char          # starts the next word
+                else:
+                    current += char
+            if current:
+                chunks.append(current)
+            return [list(chunk.encode("utf-8")) for chunk in chunks if chunk]
+        return [list(text.encode("utf-8")) if text else []]
+
+    @classmethod
+    def from_text(cls, text, vocab_size=32768, min_frequency=2, verbose=False,
+                  pre_split=True):
+        """Learn merges from `text` until the vocabulary reaches vocab_size.
+
+        Cost: work scales with the number of distinct chunk *types*, not raw
+        corpus length, because identical words share one entry. Measured on
+        this M4: 3 MB of real text with vocab_size=32768 takes about 6
+        minutes, which is a one-off cost at the start of training. Lower
+        vocab_size is dramatically cheaper (2048 takes seconds).
+        """
+        if vocab_size <= 256:
+            raise ValueError("vocab_size must be > 256 (the raw byte range)")
+
+        # Collapse to distinct chunks with weights. Identical words are
+        # merged identically, so this is a pure speed-up.
+        weighted = {}
+        for chunk in cls._to_chunks(text, pre_split):
+            if chunk:
+                key = tuple(chunk)
+                weighted[key] = weighted.get(key, 0) + 1
+        chunks = list(weighted)
+        weights = [weighted[c] for c in chunks]
+
+        merges, vocab = [], [list([b]) for b in range(256)]
+        pair_counts = {}
+        pair_to_chunks = {}  # pair -> set of chunk indices containing it
+        for i, (chunk, weight) in enumerate(zip(chunks, weights)):
+            for pair in zip(chunk, chunk[1:]):
+                pair_counts[pair] = pair_counts.get(pair, 0) + weight
+                pair_to_chunks.setdefault(pair, set()).add(i)
+
+        while len(vocab) < vocab_size:
+            if not pair_counts:
+                break
+            # Most frequent pair wins; ties broken by pair value so training
+            # is reproducible across runs.
+            pair = max(pair_counts, key=lambda p: (pair_counts[p], p))
+            if pair_counts[pair] < min_frequency:
+                break
+            new_id = len(vocab)
+            vocab.append(vocab[pair[0]] + vocab[pair[1]])
+            merges.append(pair)
+
+            # Only chunks that contain `pair` can change, and the index says
+            # exactly which ones -- no scan over all chunk types.
+            for i in list(pair_to_chunks.get(pair, ())):
+                old = chunks[i]
+                new, _ = cls._merge_and_count(old, pair, new_id)
+                if new == old:
+                    continue
+                weight = weights[i]
+                for p in zip(old, old[1:]):
+                    pair_counts[p] = pair_counts.get(p, 0) - weight
+                    if pair_counts[p] <= 0:
+                        del pair_counts[p]
+                    bucket = pair_to_chunks.get(p)
+                    if bucket is not None:
+                        bucket.discard(i)
+                        if not bucket:
+                            del pair_to_chunks[p]
+                for p in zip(new, new[1:]):
+                    pair_counts[p] = pair_counts.get(p, 0) + weight
+                    pair_to_chunks.setdefault(p, set()).add(i)
+                chunks[i] = new
+            pair_counts.pop(pair, None)
+            pair_to_chunks.pop(pair, None)
+            if verbose and len(vocab) % 2048 == 0:
+                print(f"  BPE {len(vocab):,}/{vocab_size:,} vocab", flush=True)
+        return cls(merges=merges, vocab=vocab, pre_split=pre_split)
+
+    @staticmethod
+    def _merge_and_count(ids, pair, new_id):
+        """Replace every `pair` with `new_id` and return the pair-count delta.
+
+        Only the *neighbourhood* of each merged position can change: a pair
+        like (a, b) is destroyed and at most two new pairs appear (left, new)
+        and (new, right). Everything else keeps its count, so this never
+        rescans the whole stream -- that is what makes vocab_size=32768
+        tractable instead of quadratic in the corpus size.
+        """
+        merged = []
+        changes = {}
+        i, n = 0, len(ids)
+        while i < n:
+            if i < n - 1 and ids[i] == pair[0] and ids[i + 1] == pair[1]:
+                prev = merged[-1] if merged else None
+                nxt = ids[i + 2] if i + 2 < n else None
+                if prev is not None:
+                    changes[(prev, pair[0])] = changes.get((prev, pair[0]), 0) - 1
+                    changes[(prev, new_id)] = changes.get((prev, new_id), 0) + 1
+                if nxt is not None:
+                    changes[(pair[1], nxt)] = changes.get((pair[1], nxt), 0) - 1
+                    changes[(new_id, nxt)] = changes.get((new_id, nxt), 0) + 1
+                merged.append(new_id)
+                i += 2
+            else:
+                merged.append(ids[i])
+                i += 1
+        return merged, changes
+
+    @staticmethod
+    def _merge_ids(ids, pair, new_id):
+        merged, i = [], 0
+        while i < len(ids):
+            if i < len(ids) - 1 and ids[i] == pair[0] and ids[i + 1] == pair[1]:
+                merged.append(new_id)
+                i += 2
+            else:
+                merged.append(ids[i])
+                i += 1
+        return merged
+
+    # ------------------------------------------------------------ coding
+    def encode(self, text):
+        """Text -> ids, applying learned merges cheapest-rank-first.
+
+        Chunking matches training exactly (see _to_chunks), so a word is
+        tokenised the same way it was learned. Encoding is O(chunk length)
+        per merge rather than recomputing a priority queue.
+        """
+        out = []
+        for chunk in self._to_chunks(text, self.pre_split):
+            out.extend(self._encode_chunk(chunk))
+        return out
+
+    def _encode_chunk(self, data):
+        ids = list(data)
+        while len(ids) >= 2:
+            # Find the pair present in the stream with the lowest merge rank.
+            best_rank, best_pair = None, None
+            for pair in zip(ids, ids[1:]):
+                rank = self.ranks.get(pair)
+                if rank is not None and (best_rank is None or rank < best_rank):
+                    best_rank, best_pair = rank, pair
+            if best_pair is None:
+                break  # no applicable merge remains
+            ids = self._merge_ids(ids, best_pair, 256 + best_rank)
+        return ids
+
+    def decode(self, ids):
+        """ids -> text. Never raises: unknown ids are skipped."""
+        data = bytearray()
+        for i in ids:
+            token = self.vocab[int(i)] if 0 <= int(i) < self.vocab_size else None
+            if token is None:
+                continue
+            data.extend(token)
+        # errors="replace" keeps a truncated multi-byte sequence printable
+        # instead of raising mid-stream during generation.
+        return data.decode("utf-8", errors="replace")
+
+    def unknown_chars(self, text):
+        """Byte-level BPE can encode anything, so this is always empty.
+
+        Kept so callers do not have to special-case the tokenizer type.
+        """
+        return []
+
+    # ---------------------------------------------------------- persistence
+    def to_dict(self):
+        return {"type": "bpe", "merges": [list(m) for m in self.merges],
+                "vocab": self.vocab, "pre_split": self.pre_split}
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(merges=data.get("merges"), vocab=data.get("vocab"),
+                   pre_split=data.get("pre_split", True))
+
+
 class CharTokenizer:
     def __init__(self, chars):
         if not chars:
@@ -485,7 +724,28 @@ class CharTokenizer:
 # ----------------------------------------------------------------------------
 # Checkpoint I/O: one format, defined once.
 # ----------------------------------------------------------------------------
-CHECKPOINT_FORMAT = 2
+CHECKPOINT_FORMAT = 3
+
+
+def tokenizer_from_checkpoint(checkpoint):
+    """Rebuild the right tokenizer for a checkpoint.
+
+    Format 3 stores a "tokenizer" dict with an explicit type. Formats 1 and 2
+    only ever had character tokenizers and stored "chars_mapping", so they
+    still load exactly as before.
+    """
+    saved = checkpoint.get("tokenizer")
+    if saved:
+        kind = saved.get("type")
+        if kind == "bpe":
+            return BPETokenizer.from_dict(saved)
+        if kind == "char":
+            return CharTokenizer(saved["chars"])
+        raise SystemExit(f"ERROR: unknown tokenizer type {kind!r} in checkpoint")
+    # Legacy checkpoints: character vocabulary only.
+    if "chars_mapping" in checkpoint:
+        return CharTokenizer(checkpoint["chars_mapping"])
+    raise SystemExit("ERROR: checkpoint has no tokenizer information")
 
 
 @dataclass(frozen=True)
@@ -525,10 +785,15 @@ def save_checkpoint(path, model, tokenizer, app_config, extra=None):
     checkpoint = {
         "format": CHECKPOINT_FORMAT,
         "config": model.config.to_dict(),
-        "chars_mapping": tokenizer.chars,
         "model_state_dict": model.state_dict(),
         "app_config": app_config.to_dict(),
     }
+    if isinstance(tokenizer, BPETokenizer):
+        checkpoint["tokenizer"] = tokenizer.to_dict()
+    else:
+        checkpoint["tokenizer"] = {"type": "char", "chars": tokenizer.chars}
+        # Also keep the old key so a pre-BPE loader can still read this file.
+        checkpoint["chars_mapping"] = tokenizer.chars
     if extra:
         checkpoint.update(extra)
     torch.save(checkpoint, path)

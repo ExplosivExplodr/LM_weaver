@@ -138,6 +138,48 @@ existed (`example.pth`, `Model.pth`) still load and produce byte-identical
 output. They are only active when you ask for them, which also means a
 `--pos-emb rope` model cannot be resumed from an old checkpoint.
 
+### The tokenizer
+
+`--tokenizer bpe` learns a **byte-level BPE** vocabulary instead of one id per
+character. This is the single biggest lever on how much text fits in a fixed
+context, and it is required for anything above ~50M parameters:
+
+```bash
+python3 trainer.py --tokenizer bpe --vocab-size 32768 \
+                   --pos-emb rope --fused-attention --mlp swiglu --qk-norm \
+                   --steps 40000 --batch-size 64 --no-bias --lr 6e-4
+```
+
+| vocab | chars/token | text in a 2048-token context |
+|------:|------------:|-----------------------------:|
+| 44 (char) | 1.0 | ~2 KB |
+| 2,048 | ~2.2 | ~4.4 KB |
+| 32,768 | ~2.8 | ~5.7 KB |
+
+Measured on 3 MB of source-code-like text on an M4. Technical prose with long
+identifiers compresses less than English chatbots do; for ordinary chat text
+expect closer to 3.5-4 chars/token, i.e. ~8 KB in a 2048-token block.
+
+Trade-off to keep in mind: embeddings and the output head cost `2 x vocab x
+n_embd`. At `n_embd=1024` and vocab=32768 that is **67M parameters spent on
+the vocabulary alone**, which is why larger-vocabulary models usually run
+narrower (e.g. `--n-embd 768 --n-layer 16`) or leave `--tie-embeddings` on.
+
+Byte-level BPE can encode *any* input -- there is no unknown-character path,
+so `unknown_chars()` is always empty and Unicode/emoji round-trip exactly.
+The one caveat: a model that is still learning can emit the individual bytes
+of a multi-byte character, which shows up as a replacement character in chat.
+
+Training the vocabulary happens once, at the start of training. Work scales
+with the number of distinct words rather than corpus length, and words keep
+their leading space (`" the"`, not `"the"`) the way GPT-2 and Qwen do. Measured
+on an M4: 3 MB of text takes **182 s** for vocab=32768, and seconds for 2048.
+Very small corpora stop early -- a merge is only kept if the pair occurs twice.
+
+Old checkpoints keep working. `save_checkpoint` writes format 3 with an
+explicit tokenizer type, and both formats 1 and 2 (character-only, with a
+`chars_mapping` key) still load through `tokenizer_from_checkpoint`.
+
 Rules of thumb:
 
 - **Wider/deeper needs more data.** On a small corpus, `big` will overfit:

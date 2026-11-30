@@ -12,10 +12,10 @@ import torch
 
 from .model import (
     AppConfig,
-    CharTokenizer,
     ModelConfig,
     ScratchLanguageModel,
     load_checkpoint,
+    tokenizer_from_checkpoint,
 )
 
 if torch.backends.mps.is_available():
@@ -74,7 +74,7 @@ def load_model(path, requested_device):
     checkpoint = load_checkpoint(path, map_location="cpu")
 
     config = ModelConfig.from_dict(checkpoint["config"])
-    tokenizer = CharTokenizer(checkpoint["chars_mapping"])
+    tokenizer = tokenizer_from_checkpoint(checkpoint)
     app_config = AppConfig.from_dict(checkpoint.get("app_config", {}))
 
     model = ScratchLanguageModel(config)
