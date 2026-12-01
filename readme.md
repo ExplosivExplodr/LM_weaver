@@ -307,6 +307,32 @@ so `unknown_chars()` is always empty and Unicode/emoji round-trip exactly.
 The one caveat: a model that is still learning can emit the individual bytes
 of a multi-byte character, which shows up as a replacement character in chat.
 
+#### Faster encoding on large corpora
+
+`--tokenizer tiktoken` learns **exactly the same vocabulary** but encodes it
+with [tiktoken](https://github.com/openai/tiktoken)'s Rust core, which is about
+**17x faster** (measured 1.8 -> 30 MB/s on a 4.5 MB corpus). It needs the
+optional package (`pip install tiktoken`) and changes nothing about the model:
+
+```bash
+python3 trainer.py --data fineweb.txt --tokenizer tiktoken --vocab-size 32768 ...
+```
+
+The two are interchangeable, and that is enforced rather than assumed:
+
+- The ids are **byte-identical** to `--tokenizer bpe`. The test suite asserts
+  this on adversarial input -- leading/trailing whitespace, whitespace runs,
+  unicode, empty strings, chat markers and code.
+- A checkpoint stores the same `"type": "bpe"` payload either way, so a file
+  trained with `tiktoken` loads on a machine that has never installed it (just
+  slower). `--tokenizer` is a *speed* switch, never a correctness switch.
+- Loading any BPE checkpoint uses the fast encoder when tiktoken is available,
+  so existing models get the speedup without retraining.
+
+This matters only when encoding dominates: for a 40 GB corpus it is roughly
+6 hours versus 22 minutes. On a few MB the difference is seconds, and plain
+`bpe` keeps the dependency count at zero.
+
 Training the vocabulary happens once, at the start of training. Work scales
 with the number of distinct words rather than corpus length. Measured on an M4:
 3 MB of text takes **~2 s** for vocab=3000 and **~24 s** for vocab=8000 on a

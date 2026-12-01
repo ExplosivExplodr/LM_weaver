@@ -18,6 +18,7 @@ from .model import (
     CharTokenizer,
     ModelConfig,
     ScratchLanguageModel,
+    TiktokenBPETokenizer,
     save_checkpoint,
 )
 
@@ -103,8 +104,10 @@ def parse_args():
                         help="RMSNorm q/k before attention; needs --fused-attention")
 
     tok = parser.add_argument_group("tokenizer")
-    tok.add_argument("--tokenizer", choices=["char", "bpe"], default="char",
-                     help="'bpe' learns a subword vocabulary (default: char)")
+    tok.add_argument("--tokenizer", choices=["char", "bpe", "tiktoken"], default="char",
+                     help="'bpe' learns a subword vocabulary (default: char); "
+                          "'tiktoken' is the same vocabulary encoded by tiktoken, "
+                          "~17x faster on large corpora (needs pip install tiktoken)")
     tok.add_argument("--vocab-size", type=int, default=32768,
                      help="BPE vocabulary size (default 32768, Qwen-scale)")
 
@@ -417,11 +420,24 @@ def build_tokenizer(text, kind="char", vocab_size=2048):
     byte-level vocabulary of `vocab_size` tokens, which is what makes larger
     models worth training: a 500-character sentence becomes ~120 tokens
     instead of 500, so the same block_size covers far more text.
+
+    "tiktoken" learns exactly the same vocabulary as "bpe" but encodes it with
+    tiktoken's Rust core, which is ~17x faster. The ids are identical, so the
+    choice only affects speed; it matters when the corpus is large enough that
+    encoding dominates the run.
     """
     if kind == "char":
         return CharTokenizer.from_text(text)
     if kind == "bpe":
         return BPETokenizer.from_text(text, vocab_size=vocab_size)
+    if kind == "tiktoken":
+        if not TiktokenBPETokenizer.available():
+            raise SystemExit(
+                "ERROR: --tokenizer tiktoken needs the optional tiktoken package.\n"
+                "Install it with:  pip install tiktoken\n"
+                "Or use --tokenizer bpe, which produces identical ids."
+            )
+        return TiktokenBPETokenizer.from_text(text, vocab_size=vocab_size)
     raise SystemExit(f"ERROR: unknown tokenizer {kind!r}")
 
 

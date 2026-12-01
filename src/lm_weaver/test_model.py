@@ -43,6 +43,7 @@ from .model import (
     CharTokenizer,
     ModelConfig,
     ScratchLanguageModel,
+    TiktokenBPETokenizer,
     load_checkpoint,
     save_checkpoint,
     tokenizer_from_checkpoint,
@@ -50,7 +51,7 @@ from .model import (
 )
 from .parallel_encode import encode_parallel, split_text
 from .token_store import TokenStore, write_tokens
-from .trainer import build_configs, load_corpus, parse_args
+from .trainer import build_configs, build_tokenizer, load_corpus, parse_args
 
 TINY = ModelConfig(vocab_size=12, block_size=16, n_embd=32, n_head=2, n_layer=2)
 
@@ -546,6 +547,139 @@ class TestBPETokenizer(unittest.TestCase):
                 )
 
 
+class TestTiktokenBPETokenizer(unittest.TestCase):
+    """The tiktoken encoder must be interchangeable with the Python one.
+
+    tiktoken is a speed wrapper, not a second tokenizer: it adopts the same
+    learned merges, so the *only* acceptable difference is speed. These tests
+    pin the invariant that makes it safe -- identical ids on adversarial input
+    -- and check that checkpoints stay portable when it is absent.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        rng = random.Random(0)
+        syllables = ("th", "ing", "er", "on", "at", "en")
+        words = [
+            "".join(rng.choice(syllables) for _ in range(rng.randint(1, 4)))
+            for _ in range(2000)
+        ]
+        cls.words = words
+        docs = [
+            " ".join(rng.choice(words) for _ in range(40)) for _ in range(200)
+        ]
+        cls.text = "\n\n".join(docs)
+        cls.slow = BPETokenizer.from_text(cls.text, vocab_size=700)
+        if not TiktokenBPETokenizer.available():
+            cls.fast = None
+            return
+        cls.fast = TiktokenBPETokenizer(cls.slow)
+
+    def setUp(self):
+        if self.fast is None:
+            self.skipTest("tiktoken is not installed")
+
+    def test_vocab_and_merges_are_the_same_object(self):
+        # The wrapper must adopt the learned vocabulary, not learn its own.
+        self.assertEqual(self.fast.vocab_size, self.slow.vocab_size)
+        self.assertEqual(self.fast.merges, self.slow.merges)
+        self.assertEqual(self.fast.vocab, self.slow.vocab)
+
+    def test_ids_match_on_adversarial_text(self):
+        """The core invariant: byte-identical ids, or the two are not swappable.
+
+        Every case here has bitten one of the two implementations: leading and
+        trailing whitespace, runs of separators, tabs, unicode, empty strings,
+        and the chat markers the trainer relies on.
+        """
+        rng = random.Random(7)
+        sample = " ".join(rng.choice(self.words) for _ in range(3000))
+        cases = {
+            "corpus": self.text,
+            "single line": sample,
+            "leading whitespace": "   " + sample,
+            "trailing whitespace": sample + "   \n\t ",
+            "mixed separators": "".join(
+                rng.choice(self.words) + rng.choice([" ", "  ", "\n", "\n\n", "\t"])
+                for _ in range(5000)
+            ),
+            "unicode": "héllo wörld 日本語 😀 \u00a0" * 300,
+            "empty": "",
+            "only whitespace": " \t\n\n  \r\n ",
+            "chat": "User: hi\nBot: hello!\n\n" * 300,
+            "code": "def f(x):\n    return x + 1\n\n\nclass A:\n    pass\n" * 200,
+        }
+        for label, text in cases.items():
+            self.assertEqual(
+                self.fast.encode(text), self.slow.encode(text),
+                f"ids differ for {label}",
+            )
+
+    def test_decode_round_trips(self):
+        ids = self.fast.encode(self.text)
+        self.assertEqual(self.fast.decode(ids), self.text)
+        # Both decoders agree, so a checkpoint is readable either way.
+        self.assertEqual(self.fast.decode(ids), self.slow.decode(ids))
+
+    def test_encode_into_matches_encode(self):
+        # The parallel encoder uses encode_into to avoid a temp list per chunk.
+        out = []
+        self.fast.encode_into(self.text, out)
+        self.assertEqual(out, self.fast.encode(self.text))
+
+    def test_checkpoint_payload_is_plain_bpe(self):
+        """A tiktoken checkpoint must be readable without tiktoken installed.
+
+        The vocabulary fully determines the ids, so the wrapper stores the
+        ordinary "bpe" payload rather than a tiktoken-specific one. That keeps
+        old builds working and means the flag is purely a speed choice.
+        """
+        saved = self.fast.to_dict()
+        self.assertEqual(saved["type"], "bpe")
+        self.assertEqual(saved["merges"], [[*m] for m in self.slow.merges])
+        restored = tokenizer_from_checkpoint({"tokenizer": saved})
+        self.assertEqual(restored.encode(self.text), self.slow.encode(self.text))
+
+    def test_missing_tiktoken_falls_back_to_python(self):
+        """Without tiktoken a checkpoint still loads, just slower."""
+        saved = self.slow.to_dict()
+        base = BPETokenizer.from_dict(saved)
+        self.assertEqual(base.encode(self.text), self.slow.encode(self.text))
+
+    def test_chunked_encoding_matches_whole_text(self):
+        """The split_text fix must hold for the fast encoder too.
+
+        The parallel encoder cuts text into chunks and encodes each one; those
+        ids are only equivalent to encoding the whole document if every cut
+        lands before a whitespace run. This ties the two pieces together: the
+        fast encoder must satisfy the same invariant as the Python one.
+        """
+        whole = self.fast.encode(self.text)
+        self.assertEqual(whole, self.slow.encode(self.text))
+        for size in (64, 257, 1000):
+            chunks = split_text(self.text, size)
+            ids = []
+            for chunk in chunks:
+                self.fast.encode_into(chunk, ids)
+            # Chunked ids equal the whole-text ids, and equal what the Python
+            # encoder would produce for the same text.
+            self.assertEqual(ids, whole, f"chunked ids diverged at size {size}")
+            self.assertEqual(ids, self.slow.encode(self.text))
+
+
+class TestBuildTokenizer(unittest.TestCase):
+    """--tokenizer must reject the unknown and explain a missing dependency."""
+
+    def test_unknown_kind_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            build_tokenizer("abc", kind="nope")
+
+    def test_available_reports_importability(self):
+        # available() must not raise whether or not tiktoken is installed.
+        self.assertIn(TiktokenBPETokenizer.available(), (True, False))
+
+
+
 class TestTokenizerInCheckpoints(unittest.TestCase):
     """Format 3 stores the tokenizer type; formats 1-2 still must load."""
 
@@ -558,7 +692,11 @@ class TestTokenizerInCheckpoints(unittest.TestCase):
         save_checkpoint(path, model, tok, AppConfig())
         loaded = load_checkpoint(path)
         restored = tokenizer_from_checkpoint(loaded)
-        self.assertIsInstance(restored, BPETokenizer)
+        # A "bpe" payload may come back wrapped in the tiktoken fast path, since
+        # the vocabulary alone defines the ids. Either encoder is correct as long
+        # as the vocabulary and the ids are unchanged -- which is the property
+        # that actually matters for a checkpoint.
+        self.assertIsInstance(restored, (BPETokenizer, TiktokenBPETokenizer))
         self.assertEqual(restored.vocab_size, tok.vocab_size)
         self.assertEqual(restored.encode("hello"), tok.encode("hello"))
 

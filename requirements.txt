@@ -6,3 +6,8 @@ inputimeout
 
 # Optional: enables --hf-dataset (train straight from the Hugging Face Hub).
 datasets
+
+# Optional: enables --tokenizer tiktoken, which encodes ~17x faster than the
+# pure-Python BPE encoder. It learns the SAME vocabulary and produces identical
+# ids, so this only affects speed -- --tokenizer bpe works without it.
+tiktoken
