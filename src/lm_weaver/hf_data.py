@@ -30,6 +30,11 @@ MESSAGE_COLUMNS = ("messages", "conversations", "conversation")
 # Fallback: single-turn datasets with one prompt and one response column.
 PROMPT_COLUMNS = ("prompt", "question", "instruction", "input")
 RESPONSE_COLUMNS = ("response", "answer", "output", "completion")
+# Pretraining corpora (FineWeb, FineWeb-Edu, C4, ...) are not dialogue at all:
+# they have one free-form document per row and no instruction/response split.
+# These column names are checked after the dialogue layouts and are only used
+# by --text-field / example_to_document, never by the conversation path.
+DOCUMENT_COLUMNS = ("text", "content", "document", "raw_content")
 
 
 def _import_datasets():
@@ -174,6 +179,88 @@ def _structured_messages(raw):
     return turns
 
 
+def example_to_document(example, text_field=None):
+    """Return the raw document text of one pretraining row, or None.
+
+    This is the non-dialogue path used for corpora like FineWeb-Edu, whose
+    rows are ``{"text": "...", "url": ..., "score": ...}``. Nothing is
+    reformatted: a base model should see the prose as written, so no ``User:``
+    / ``Bot:`` prefixes are added and internal newlines are kept.
+
+    `text_field` names the column explicitly (``--text-field``); without it the
+    DOCUMENT_COLUMNS names are tried in order.
+    """
+    if text_field is not None:
+        value = example.get(text_field)
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
+    name = _find_column(example, DOCUMENT_COLUMNS)
+    if name is None:
+        return None
+    text = str(example[name]).strip()
+    return text or None
+
+
+def is_dialogue_example(example):
+    """True if the row carries a conversation, i.e. example_to_text can work."""
+    return example_to_text(example) is not None
+
+
+def load_document_corpus(
+    name,
+    config=None,
+    split="train",
+    max_examples=None,
+    text_field=None,
+    min_chars=0,
+    streaming=True,
+):
+    """Load a pretraining dataset (FineWeb-Edu, C4, ...) as one big text blob.
+
+    Separate from `load_hf_corpus` because that function only understands
+    conversations: it looks for a message list or a prompt/response pair, and
+    a FineWeb-Edu row has neither, so every row would be silently skipped and
+    the run would abort with "no usable conversations".
+
+    Documents are joined with a blank line, which is also what the trainer's
+    blank-line turn separator expects for a base corpus.
+    """
+    datasets = _import_datasets()
+    dataset = _load_dataset(datasets, name, config, split, streaming)
+
+    parts, kept, skipped, chars = [], 0, 0, 0
+    for row in dataset:
+        text = example_to_document(row, text_field=text_field)
+        if text is None or len(text) < min_chars:
+            skipped += 1
+            continue
+        parts.append(text)
+        kept += 1
+        chars += len(text)
+        if max_examples is not None and kept >= max_examples:
+            break
+
+    if not parts:
+        raise SystemExit(
+            f"ERROR: no usable documents in {name!r} (split {split!r}).\n"
+            "Rows were skipped because the text column was missing or shorter "
+            "than --min-chars.\n"
+            f"Columns tried: {', '.join(DOCUMENT_COLUMNS)}. "
+            "If the text lives elsewhere, pass --text-field COLUMN."
+        )
+
+    print(
+        f"Loaded {kept:,} documents ({chars / 1e6:.1f} MB of text) "
+        f"from {name!r}"
+        + (f" [{config}]" if config else "")
+        + f" split={split!r}"
+        + (f" (skipped {skipped:,} rows)" if skipped else "")
+    )
+    return "\n\n".join(parts)
+
+
 def _dataset_hint(name, error):
     return (
         f"ERROR: could not load dataset {name!r}:\n{error}\n\n"
@@ -292,8 +379,14 @@ def load_hf_corpus(
     return "\n\n".join(examples)
 
 
-def load_jsonl_corpus(path, max_examples=None):
-    # Read a local .jsonl/.json file of conversations.
+def load_jsonl_corpus(path, max_examples=None, text_field=None, min_chars=0,
+                      as_documents=False):
+    """Read a local .jsonl/.json file of conversations or documents.
+
+    `as_documents` (from --pretrain) switches to the plain-text path, for a
+    FineWeb-Edu shard downloaded to disk: each row's text column is taken
+    verbatim instead of being searched for dialogue.
+    """
     examples = []
     with open(path, "r", encoding="utf-8") as handle:
         for line in handle:
@@ -306,13 +399,27 @@ def load_jsonl_corpus(path, max_examples=None):
                 continue
             if isinstance(row, list):
                 row = {"messages": row}
-            text = example_to_text(row) if isinstance(row, dict) else None
-            if text is None:
+            if not isinstance(row, dict):
                 continue
-            examples.append(text)
+            if as_documents:
+                text = example_to_document(row, text_field=text_field)
+                if text is None or len(text) < min_chars:
+                    continue
+                examples.append(text)
+            else:
+                text = example_to_text(row)
+                if text is None:
+                    continue
+                examples.append(text)
             if max_examples is not None and len(examples) >= max_examples:
                 break
     if not examples:
-        raise SystemExit(f"ERROR: no usable conversations found in '{path}'.")
-    print(f"Loaded {len(examples):,} conversations from '{path}'")
+        raise SystemExit(
+            f"ERROR: no usable {'documents' if as_documents else 'conversations'}"
+            f" found in '{path}'."
+        )
+    print(
+        f"Loaded {len(examples):,} "
+        f"{'documents' if as_documents else 'conversations'} from '{path}'"
+    )
     return "\n\n".join(examples)

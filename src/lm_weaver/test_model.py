@@ -3,7 +3,9 @@
     python3 -m pytest test_model.py -q
     python3 test_model.py
 """
+import json
 import os
+import random
 import shutil
 import sys
 import tempfile
@@ -28,7 +30,12 @@ from .chat_format import (
     split_reasoning,
 )
 from .finetune import ChatTokenWrapper, expand_model
-from .hf_data import example_to_text
+from .hf_data import (
+    example_to_document,
+    example_to_text,
+    example_to_turns,
+    load_jsonl_corpus,
+)
 from .model import (
     AppConfig,
     BPETokenizer,
@@ -784,12 +791,73 @@ class TestTokenStore(unittest.TestCase):
             self.assertEqual("".join(split_text(text, size)), text)
 
     def test_split_text_never_cuts_a_word(self):
+        """No chunk may start or end in the middle of a word.
+
+        Note this replaces the old assertion that every chunk ends with a
+        newline. That is *not* the property that matters, and insisting on it
+        would rule out the safe boundaries needed for single-line text. What
+        matters is that a boundary never falls between two non-whitespace
+        characters, so no word is sliced: a sliced word would learn or encode
+        different merges from the whole-text run.
+        """
         text = "\n".join("word%d other%d" % (i, i) for i in range(500))
-        for piece in split_text(text, 200):
-            # A piece is a run of whole lines, so it ends at a newline unless
-            # it is the final piece.
-            if not piece.endswith("\n"):
-                self.assertTrue(text.endswith(piece))
+        for size in (200, 1000, 5000):
+            chunks = list(split_text(text, size))
+            self.assertEqual("".join(chunks), text)
+            for left, right in zip(chunks, chunks[1:]):
+                # A cut between two word characters would split a word.
+                self.assertFalse(
+                    not left[-1].isspace() and not right[0].isspace(),
+                    f"chunk_chars={size}: cut inside a word at "
+                    f"{left[-12:]!r} | {right[:12]!r}",
+                )
+
+    def test_split_text_chunks_encode_like_whole_text(self):
+        """Chunked ids must equal serial ids -- for every kind of text.
+
+        Regression test. `split_text` used to fall back to a hard cut whenever
+        a chunk contained no newline, which sliced words in half. The
+        newline-separated cases happened to be unaffected, so the original
+        tests passed while long single-line text was silently corrupted: the
+        training ids depended on where the chunk boundary landed.
+
+        Cutting must go immediately *before* a whitespace run. Cutting after
+        one turns that whitespace into a trailing run, and the chunking rule
+        makes a trailing whitespace character stand alone instead of leading
+        the next word, so the two sides disagree on exactly one token.
+        """
+        syllables = ("th", "ing", "er", "on", "at", "en", "re", "st")
+        rng = random.Random(0)
+        words = [
+            "".join(rng.choice(syllables) for _ in range(rng.randint(1, 4)))
+            for _ in range(4000)
+        ]
+
+        def sample(count):
+            return " ".join(rng.choice(words) for _ in range(count))
+
+        # One long line with no newlines at all: the case that used to fail.
+        cases = {
+            "single line": sample(40000),
+            "blank-line separated": "\n\n".join(sample(120) for _ in range(200)),
+            "line per sentence": "\n".join(sample(20) for _ in range(2000)),
+            "mixed whitespace": "".join(
+                rng.choice(words) + rng.choice([" ", "  ", "\n", "\n\n", "\t"])
+                for _ in range(20000)
+            ),
+        }
+        for label, text in cases.items():
+            tokenizer = BPETokenizer.from_text(text, vocab_size=400)
+            whole = tokenizer.encode(text)
+            for size in (500, 2000, 10000):
+                chunks = list(split_text(text, size))
+                self.assertEqual("".join(chunks), text, f"{label}/{size} lossy")
+                chunked = [
+                    i for chunk in chunks for i in tokenizer.encode(chunk)
+                ]
+                self.assertEqual(
+                    chunked, whole, f"{label} chunk_chars={size} changed the ids"
+                )
 
     def test_parallel_encode_matches_single_process(self):
         # The core correctness claim: tokenizing in chunks on several
@@ -1128,6 +1196,96 @@ class TestModelExpansion(unittest.TestCase):
 
 
 
+
+
+class TestPretrainingCorpora(unittest.TestCase):
+    """FineWeb-Edu style datasets are documents, not conversations.
+
+    The bug this covers: `example_to_text` only looks for a message list or a
+    prompt/response pair, so every FineWeb-Edu row used to be skipped and the
+    run died with "no usable conversations".
+    """
+
+    # The real schema of HuggingFaceFW/fineweb-edu, from its dataset card.
+    ROW = {
+        "text": "Photosynthesis converts light into chemical energy.",
+        "id": "abc",
+        "dump": "CC-MAIN-2013-20",
+        "url": "https://example.edu/a",
+        "date": "2013-01-01",
+        "file_path": "data/en/a.parquet",
+        "language": "en",
+        "language_score": 0.99,
+        "token_count": 8,
+        "score": 3.0,
+        "int_score": 3,
+    }
+
+    def test_document_column_is_not_treated_as_dialogue(self):
+        self.assertIsNone(example_to_text(self.ROW))
+        self.assertIsNone(example_to_turns(self.ROW))
+
+    def test_example_to_document_returns_raw_text(self):
+        self.assertEqual(
+            example_to_document(self.ROW),
+            "Photosynthesis converts light into chemical energy.",
+        )
+
+    def test_document_keeps_newlines_and_adds_no_prefixes(self):
+        row = {"text": "Line one.\n\nLine two."}
+        text = example_to_document(row)
+        self.assertEqual(text, "Line one.\n\nLine two.")
+        self.assertNotIn("User:", text)
+        self.assertNotIn("Bot:", text)
+
+    def test_explicit_text_field(self):
+        row = {"body": "  Some prose.  "}
+        self.assertEqual(example_to_document(row, text_field="body"), "Some prose.")
+        self.assertIsNone(example_to_document(row, text_field="text"))
+        # Auto-detect cannot know about "body".
+        self.assertIsNone(example_to_document(row))
+
+    def test_blank_and_missing_rows_return_none(self):
+        self.assertIsNone(example_to_document({"text": "   "}))
+        self.assertIsNone(example_to_document({"url": "x"}))
+        self.assertIsNone(example_to_document({}))
+
+    def test_conversations_still_win_over_the_text_column(self):
+        """A chat dataset may also carry a 'text' column; dialogue must win."""
+        row = {
+            "text": "rendered transcript",
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello!"},
+            ],
+        }
+        self.assertEqual(example_to_text(row), "User: Hi\nBot: Hello!")
+        self.assertEqual(example_to_document(row), "rendered transcript")
+
+    def test_local_jsonl_as_documents(self):
+        path = os.path.join(self.tmpdir, "fwe.jsonl")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(self.ROW) + "\n")
+            handle.write(json.dumps({"text": "tiny"}) + "\n")
+        text = load_jsonl_corpus(path, min_chars=10, as_documents=True)
+        self.assertEqual(
+            text, "Photosynthesis converts light into chemical energy."
+        )
+
+    def test_local_jsonl_conversations_unchanged(self):
+        path = os.path.join(self.tmpdir, "chat.jsonl")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello!"},
+            ]}) + "\n")
+        self.assertEqual(load_jsonl_corpus(path), "User: Hi\nBot: Hello!")
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
 
 if __name__ == "__main__":

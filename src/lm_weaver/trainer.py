@@ -68,6 +68,14 @@ def parse_args():
     hf.add_argument("--hf-split", default="train", help="split to use")
     hf.add_argument("--hf-max-examples", type=int, default=None,
                     help="stop after this many conversations")
+    hf.add_argument("--text-field", default=None,
+                    help="column holding raw document text, for pretraining "
+                         "corpora like FineWeb-Edu (default: auto-detect "
+                         "text/content/document)")
+    hf.add_argument("--pretrain", action="store_true",
+                    help="treat --hf-dataset as plain documents, not dialogue")
+    hf.add_argument("--min-chars", type=int, default=0,
+                    help="skip documents shorter than this many characters")
     parser.add_argument("--out", default="my_lm.pth", help="checkpoint to write")
     parser.add_argument("--steps", type=int, default=5000)
     parser.add_argument("--preset", choices=sorted(PRESETS), default="base")
@@ -196,9 +204,29 @@ def read_training_text(args):
             from .hf_data import load_jsonl_corpus
 
             return load_jsonl_corpus(
-                args.hf_dataset, max_examples=args.hf_max_examples
+                args.hf_dataset,
+                max_examples=args.hf_max_examples,
+                text_field=args.text_field,
+                min_chars=args.min_chars,
+                as_documents=args.pretrain,
             )
-        from .hf_data import load_hf_corpus
+        from .hf_data import load_document_corpus, load_hf_corpus
+
+        # Plain-text corpora (FineWeb-Edu and friends) have no conversation
+        # columns. --pretrain forces the document path; --text-field names the
+        # column explicitly. Otherwise the dataset's own features decide.
+        want_documents = (
+            args.pretrain or args.text_field is not None or _hf_is_documents(args)
+        )
+        if want_documents:
+            return load_document_corpus(
+                args.hf_dataset,
+                config=args.hf_config,
+                split=args.hf_split,
+                max_examples=args.hf_max_examples,
+                text_field=args.text_field,
+                min_chars=args.min_chars,
+            )
 
         return load_hf_corpus(
             args.hf_dataset,
@@ -218,6 +246,35 @@ def read_training_text(args):
         )
     with open(path, "r", encoding="utf-8") as handle:
         return handle.read()
+
+
+def _hf_is_documents(args):
+    """True if the dataset's schema looks like plain text rather than dialogue.
+
+    Reads only the declared features (no rows are downloaded for this check),
+    so it works for a 1.3T-token corpus as cheaply as for a tiny one. Any
+    failure is treated as "unknown -> not documents", which keeps the old
+    conversation behaviour as the default.
+    """
+    try:
+        from .hf_data import DOCUMENT_COLUMNS, MESSAGE_COLUMNS, PROMPT_COLUMNS
+
+        datasets = _import_datasets()
+        builder = datasets.load_dataset_builder(
+            args.hf_dataset, name=args.hf_config
+        )
+        names = set(builder.info.features or {})
+    except Exception:
+        return False
+    if names & (set(MESSAGE_COLUMNS) | set(PROMPT_COLUMNS)):
+        return False
+    return bool(names & set(DOCUMENT_COLUMNS))
+
+
+def _import_datasets():
+    from .hf_data import _import_datasets as importer
+
+    return importer()
 
 
 def describe_source(args):

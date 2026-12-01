@@ -6,11 +6,13 @@ large text chunks and hands them to a *process* pool; each worker encodes a
 chunk and streams the ids back to the parent, which appends them to the token
 file. Nothing is ever concatenated into one big string, so memory stays flat.
 
-The split points matter: a chunk boundary must fall on a newline so that no
-word is cut in half between workers (a cut word would tokenize differently from
-how it was learned). `split_text` only ever breaks on '\\n', and drops a word
-only when it would straddle the boundary, which cannot happen for text whose
-turns are newline-separated the way --data and --hf-dataset produce.
+The split points matter: a chunk boundary must fall where the tokenizer would
+have split anyway, so no word is cut in half between workers (a cut word would
+tokenize differently from how it was learned). `split_text` breaks immediately
+*before* a whitespace run -- preferring a blank line, then any newline, then
+any single separator -- which is exactly the position the chunking rule treats
+as a word boundary. See `split_text` for why cutting *after* whitespace instead
+silently corrupts the ids.
 """
 import multiprocessing as mp
 import os
@@ -26,10 +28,27 @@ def default_workers():
 
 
 def split_text(text, chunk_chars=CHUNK_CHARS):
-    """Cut `text` into ~chunk_chars pieces, breaking only at newlines.
+    """Cut `text` into ~chunk_chars pieces without ever cutting a word.
 
-    Never splits a word, so every chunk tokenizes exactly as it would have in
-    the whole-corpus encode.
+    Every chunk tokenizes exactly as it would have inside the whole-corpus
+    encode, so chunked and serial ids are identical. That property is what
+    makes the process pool safe: a worker must never see a half word, because
+    it would merge differently from the way the vocabulary was learned.
+
+    The boundary must fall **immediately before** a whitespace run, never after
+    one. That is subtle and it is why this function was wrong before: the
+    tokenizer's chunking rule makes the last character of a whitespace run lead
+    the *next* word ('a\\nb' -> 'a' | '\\nb'), and a whitespace run at the very
+    end of a string stands alone instead ('a\\n' -> 'a' | '\\n'). So cutting
+    after whitespace changes that whitespace from leading to trailing, and the
+    first word of the next chunk tokenizes differently.
+
+    Boundaries are tried in order of preference, each falling on the start of a
+    whitespace run (so the whole run travels with the right-hand chunk):
+      1. a blank line, the natural document/turn break;
+      2. any newline;
+      3. the whitespace before the last word (long single-line prose);
+      4. a hard cut, only for one unbroken run longer than a whole chunk.
     """
     if len(text) <= chunk_chars:
         yield text
@@ -41,16 +60,65 @@ def split_text(text, chunk_chars=CHUNK_CHARS):
         if end >= length:
             yield text[start:]
             return
-        # Prefer a blank line (a turn boundary), otherwise any newline.
-        boundary = text.rfind("\n\n", start + chunk_chars // 2, end)
+        # Never look further back than halfway, or chunks shrink to nothing
+        # on pathological input and the loop stops making progress.
+        floor = start + chunk_chars // 2
+        boundary = -1
+        for separator in ("\n\n", "\n"):
+            boundary = _boundary_before_separator(text, floor, end, separator)
+            if boundary != -1:
+                break
         if boundary == -1:
-            boundary = text.rfind("\n", start + chunk_chars // 2, end)
-        if boundary == -1:
-            # No newline in half a chunk: pathological (one huge line). Fall
-            # back to the hard cut so we still make progress.
+            # No newline in this chunk: break at the last word start instead.
+            boundary = _last_word_start(text, floor, end)
+        if boundary <= start:
+            # No safe boundary in the window (one unbroken run longer than
+            # chunk_chars//2, or chunk_chars so small that no word ends inside
+            # it). The cut is unavoidable; `end` is always > start, so the
+            # loop is guaranteed to advance.
             boundary = end
-        yield text[start:boundary + 1]
-        start = boundary + 1
+        yield text[start:boundary]
+        start = boundary
+
+
+def _boundary_before_separator(text, floor, end, separator):
+    """Index where `separator` starts, searching backwards in text[floor:end].
+
+    The returned position is the separator's first character, so cutting there
+    leaves the whole run at the front of the next chunk. Returns -1 if the
+    separator does not occur, or only occurs inside an existing run of
+    whitespace (cutting there would split the run, orphaning a lone separator
+    at the end of the left chunk).
+    """
+    position = text.rfind(separator, floor, end)
+    while position != -1:
+        # position must be the START of the run, not inside it.
+        if position == 0 or not text[position - 1].isspace():
+            return position
+        # Search again strictly to the LEFT of this match. Stepping by the
+        # separator length (not by 1) guarantees progress: rfind's end bound is
+        # exclusive, so a candidate can never repeat.
+        position = text.rfind(separator, floor, position + len(separator) - 1)
+    return -1
+
+
+def _last_word_start(text, floor, end):
+    """Index of the last safe boundary in text[floor:end], or -1.
+
+    A "word start" is a non-whitespace character preceded by whitespace. But
+    the cut must go at the *whitespace* immediately before that word, not at
+    the word itself: the last whitespace character of a run leads the following
+    word ('a\\nb' -> 'a' | '\\nb'), so it has to travel with the right-hand
+    chunk. Cutting at the word instead would leave that whitespace at the end
+    of the left chunk, where it is a trailing run and stands alone.
+
+    Only a run whose final character is the boundary position is safe, so we
+    step back over any earlier whitespace in the same run.
+    """
+    for i in range(end - 1, floor, -1):
+        if not text[i].isspace() and text[i - 1].isspace():
+            return i - 1
+    return -1
 
 
 # --------------------------------------------------------------- the worker

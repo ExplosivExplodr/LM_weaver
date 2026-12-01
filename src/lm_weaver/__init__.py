@@ -22,6 +22,7 @@ from .chat_format import (
     split_reasoning,
 )
 from .finetune import ChatTokenWrapper, expand_model
+from .hf_data import example_to_document, example_to_text, load_document_corpus
 from .model import (
     AppConfig,
     BPETokenizer,
@@ -46,8 +47,11 @@ __all__ = [
     "ScratchLanguageModel",
     "TokenStore",
     "encode_parallel",
+    "example_to_document",
+    "example_to_text",
     "expand_model",
     "load_checkpoint",
+    "load_document_corpus",
     "render_conversation",
     "render_prompt",
     "save_checkpoint",

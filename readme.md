@@ -70,6 +70,47 @@ controls how much you take, and a preset that is fine for 20 exchanges will be
 heavily undertrained on 300 -- use `--preset base` or `big` and a few thousand
 steps.
 
+### Pretraining on a web corpus (FineWeb-Edu, C4, ...)
+
+Pretraining corpora are **not** conversation datasets: one row is one document,
+with no instruction/response split. FineWeb-Edu's schema is
+
+```
+text, id, dump, url, date, file_path, language, language_score,
+token_count, score, int_score
+```
+
+so there is no `messages`, `prompt` or `response` column for the dialogue
+reader to find. Those rows are now detected and taken as plain documents:
+the `text` column is used verbatim, with no `User:` / `Bot:` prefixes and with
+paragraph breaks intact, because a base model should see prose as written.
+
+```bash
+pip install datasets
+
+# the schema is detected automatically: no flag needed
+python3 trainer.py --hf-dataset HuggingFaceFW/fineweb-edu \
+    --hf-config sample-10BT \
+    --preset modern --n-embd 1536 --n-head 12 --n-layer 16 \
+    --block-size 2048 --tokenizer bpe --vocab-size 32768 \
+    --batch-size 8 --steps 100000 --out base500m.pth
+```
+
+| flag | meaning |
+| --- | --- |
+| `--pretrain` | force the document path (use it for a local `.jsonl` dump) |
+| `--text-field COLUMN` | name the text column, if it isn't `text`/`content` |
+| `--min-chars N` | skip short documents (noise, nav bars, stubs) |
+
+Detection is by declared schema only, so it costs nothing on a 1.3T-token
+corpus. A dataset that carries both `messages` and `text` is treated as
+conversation -- dialogue wins. `--hf-config sample-10BT` is ~10B tokens, which
+is a reasonable start for a model of a few hundred million parameters; the
+`default` config is ~1.3T and streams, so it never lands fully on disk.
+
+`--hf-max-examples` still applies, but for pretraining it counts *documents*,
+so the useful knob there is `--min-chars` plus however many steps you run.
+
 ## 3. Train the Model
 
 ```bash
