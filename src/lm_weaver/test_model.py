@@ -51,7 +51,7 @@ from .model import (
     transformer_flops_per_token,
 )
 from .parallel_encode import encode_parallel, iter_document_chunks, split_text
-from .token_store import TokenStore, write_tokens
+from .token_store import TokenStore, tokens_to_bytes, write_tokens
 from .trainer import (
     build_configs,
     build_tokenizer,
@@ -1008,6 +1008,27 @@ class TestTokenStore(unittest.TestCase):
         path = os.path.join(self.tmp, "t.bin")
         write_tokens(path, [[1, 2, 3]])
         self.assertEqual(os.path.getsize(path), 12)
+
+    def test_bytes_match_the_torch_storage_encoding(self):
+        """The fast packer must produce the same bytes as torch's storage.
+
+        `write_tokens` used to do `bytes(torch.tensor(ids).untyped_storage())`,
+        which is 190x slower but *was* the definition of the on-disk format.
+        Both must agree, or a token file would not be portable between versions
+        (and an mmap would read garbage).
+        """
+        ids = [0, 1, 255, 256, 300, 65535, 65536, 2**31 - 1]
+        fast = tokens_to_bytes(ids)
+        slow = bytes(torch.tensor(ids, dtype=torch.int32).untyped_storage())
+        self.assertEqual(fast, slow)
+        self.assertEqual(len(fast), 4 * len(ids))
+
+    def test_empty_chunk_is_skipped(self):
+        # An empty encode result must not write anything or crash.
+        path = os.path.join(self.tmp, "t.bin")
+        n = write_tokens(path, [[], [], [7], []])
+        self.assertEqual(n, 1)
+        self.assertEqual(os.path.getsize(path), 4)
 
     def test_batch_y_is_x_shifted_by_one(self):
         path = os.path.join(self.tmp, "t.bin")

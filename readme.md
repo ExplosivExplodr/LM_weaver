@@ -431,21 +431,45 @@ with corpus size**. Measured on an M4 (peak resident memory during tokenizing):
 | 68 MB | 10.3 M | 31 s | 680 MB |
 
 The growth you see is the raw text itself (it is read as a string before
-chunking), not the tokens. Encoding runs at about 2.1 MB/s per core, so the
-wall-clock time scales with `size / cores`.
+chunking), not the tokens. With `--tokenizer tiktoken` encoding runs at about
+**35 MB/s per process**, and the process pool scales on top of that
+(~55 MB/s measured with 4 workers on a 10-core machine), so
+`--tokenize-workers` multiplies it further.
 
 ```bash
 # tokenize on 8 processes
-python3 trainer.py --data big.txt --tokenizer bpe --tokenize-workers 8
+python3 trainer.py --data big.txt --tokenizer tiktoken --tokenize-workers 8
 
 # keep the token file somewhere with room (it is 4 bytes per token)
 python3 trainer.py --data big.txt --token-cache /scratch/tokens.bin
 ```
 
-The token file is cached in the system temp directory and reused when you run
-the same data and tokenizer again, which makes the second run start instantly.
-It is invalidated automatically when the corpus length or the vocabulary
-changes; `--reuse-tokens` forces reuse anyway (only if you are sure).
+#### Tokenize once, train many times
+
+Tokenizing is a **one-time** cost, not a per-run one. Training never re-encodes
+anything: the token file *is* the corpus from then on, and steps are random
+windows read through a memory map. So the workflow for a long run is
+
+```bash
+# 1. tokenize once (this is the expensive part)
+python3 trainer.py --data big.txt --tokenizer tiktoken --tokenize-workers 8 \
+    --token-cache /scratch/tokens.bin --steps 1     # tiny run just to build it
+
+# 2. every later run reuses it instantly -- look for "REUSING TOKEN CACHE"
+python3 trainer.py --data big.txt --tokenizer tiktoken \
+    --token-cache /scratch/tokens.bin --steps 70000
+```
+
+`--steps 1` builds the cache without wasting GPU time; the second run starts
+training immediately. The file is 4 bytes per token (10B tokens = 40 GB), so
+point `--token-cache` at a disk with room. It is invalidated automatically when
+the corpus length or the vocabulary changes; `--reuse-tokens` forces reuse
+anyway (only if you are sure). For `--hf-dataset` runs the cache key is the
+source description instead of a length, since a streamed corpus has no known
+size.
+
+Idle RAM that is not needed stays free for the OS page cache, so the file is
+read from memory after the first pass -- no per-step disk cost.
 
 Idle RAM that is not needed stays free for the OS page cache, so the file is
 read from memory after the first pass -- no per-step disk cost.

@@ -13,6 +13,7 @@ hundred KB), and the OS page cache does the caching for free.
 Format on disk is deliberately trivial: a raw array of little-endian uint32
 ids, no header. Anything that can read a binary file can inspect it.
 """
+import array
 import os
 
 import torch
@@ -20,6 +21,25 @@ import torch
 # int32 is plenty for any vocabulary (4.29B ids) and halves the bytes of int64.
 DTYPE = torch.int32
 ITEM_BYTES = 4
+# `array` typecode for a 32-bit signed int. Must agree with DTYPE, or the bytes
+# written here would not match what TokenStore maps back as int32.
+ARRAY_TYPECODE = "i"
+assert array.array(ARRAY_TYPECODE).itemsize == ITEM_BYTES
+
+
+def tokens_to_bytes(tokens):
+    """Pack a list of ids into the exact bytes this module stores.
+
+    `array.array.tobytes()` hands over the C buffer directly. The obvious
+    alternative, `bytes(torch.tensor(tokens).untyped_storage())`, looks like it
+    does the same thing but does *not*: the storage object is not a C buffer, so
+    CPython falls back to iterating it element by element. That measured 2.32 s
+    per 1M-token chunk versus 0.012 s here -- a 190x difference, and the real
+    reason tokenizing appeared to be slow: encoding was already fast (tiktoken
+    runs at ~37 MB/s) but flushing the ids to disk dominated the whole pass.
+    Both produce byte-identical output, which a test pins.
+    """
+    return array.array(ARRAY_TYPECODE, tokens).tobytes()
 
 
 def write_tokens(path, chunks, progress=None):
@@ -30,16 +50,14 @@ def write_tokens(path, chunks, progress=None):
     one chunk rather than the whole corpus. Returns the token count.
     """
     total = 0
-    with open(path, "wb") as handle:
+    # A big buffer keeps the syscalls few: 1M tokens is 4 MB, far past the point
+    # where buffering helps, but it costs nothing to be safe on small chunks.
+    with open(path, "wb", buffering=1 << 20) as handle:
         for tokens in chunks:
             if not tokens:
                 continue
-            # The file is a raw little-endian int32 array, written straight
-            # from the tensor's storage: no numpy, no torch.save wrapper, and
-            # no full-corpus tensor. `bytes(storage)` is the exact buffer.
-            block = torch.tensor(tokens, dtype=DTYPE)
-            handle.write(bytes(block.untyped_storage()))
-            total += block.numel()
+            handle.write(tokens_to_bytes(tokens))
+            total += len(tokens)
             if progress is not None:
                 progress(total)
     return total
