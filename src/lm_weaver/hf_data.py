@@ -208,6 +208,52 @@ def is_dialogue_example(example):
     return example_to_text(example) is not None
 
 
+def iter_document_corpus(
+    name,
+    config=None,
+    split="train",
+    max_examples=None,
+    text_field=None,
+    min_chars=0,
+    streaming=True,
+):
+    """Yield documents from a pretraining dataset, one at a time.
+
+    This is the memory-safe counterpart of `load_document_corpus`: that one
+    returns a single string and therefore needs the whole corpus in RAM twice
+    over (once as a list of strings, once as the joined result). FineWeb-Edu's
+    sample-10BT is ~40 GB of text, which is exactly how a training run gets
+    OOM-killed at 180 GB RSS before it reaches the GPU. Yielding rows keeps peak
+    memory at one document.
+
+    Documents are separate items, *not* joined with a blank line; the caller
+    supplies the separator. That keeps the separator visible at the point where
+    text is actually written, so a streamed corpus can reproduce the exact byte
+    sequence `"\\n\\n".join(parts)` would have produced.
+    """
+    datasets = _import_datasets()
+    dataset = _load_dataset(datasets, name, config, split, streaming)
+
+    kept, skipped = 0, 0
+    for row in dataset:
+        text = example_to_document(row, text_field=text_field)
+        if text is None or len(text) < min_chars:
+            skipped += 1
+            continue
+        kept += 1
+        yield text
+        if max_examples is not None and kept >= max_examples:
+            break
+
+    if kept == 0:
+        raise SystemExit(
+            f"ERROR: no usable documents in {name!r} (split {split!r}).\n"
+            "Rows were skipped because the text column was missing or shorter "
+            "than --min-chars.\n"
+            f"Columns tried: {', '.join(DOCUMENT_COLUMNS)}. "
+            "If the text lives elsewhere, pass --text-field COLUMN."
+        )
+
 def load_document_corpus(
     name,
     config=None,
@@ -226,37 +272,29 @@ def load_document_corpus(
 
     Documents are joined with a blank line, which is also what the trainer's
     blank-line turn separator expects for a base corpus.
+
+    WARNING: this holds the whole corpus in RAM twice -- once as the list of
+    documents and once as the joined string -- so it is only suitable for small
+    corpora. The trainer streams with `iter_document_corpus` instead. This
+    remains for callers that genuinely want a single string (tests, notebooks).
     """
-    datasets = _import_datasets()
-    dataset = _load_dataset(datasets, name, config, split, streaming)
-
-    parts, kept, skipped, chars = [], 0, 0, 0
-    for row in dataset:
-        text = example_to_document(row, text_field=text_field)
-        if text is None or len(text) < min_chars:
-            skipped += 1
-            continue
-        parts.append(text)
-        kept += 1
-        chars += len(text)
-        if max_examples is not None and kept >= max_examples:
-            break
-
-    if not parts:
-        raise SystemExit(
-            f"ERROR: no usable documents in {name!r} (split {split!r}).\n"
-            "Rows were skipped because the text column was missing or shorter "
-            "than --min-chars.\n"
-            f"Columns tried: {', '.join(DOCUMENT_COLUMNS)}. "
-            "If the text lives elsewhere, pass --text-field COLUMN."
+    parts = list(
+        iter_document_corpus(
+            name,
+            config=config,
+            split=split,
+            max_examples=max_examples,
+            text_field=text_field,
+            min_chars=min_chars,
+            streaming=streaming,
         )
-
+    )
+    chars = sum(len(part) for part in parts)
     print(
-        f"Loaded {kept:,} documents ({chars / 1e6:.1f} MB of text) "
+        f"Loaded {len(parts):,} documents ({chars / 1e6:.1f} MB of text) "
         f"from {name!r}"
         + (f" [{config}]" if config else "")
         + f" split={split!r}"
-        + (f" (skipped {skipped:,} rows)" if skipped else "")
     )
     return "\n\n".join(parts)
 

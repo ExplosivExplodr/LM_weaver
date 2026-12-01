@@ -81,6 +81,51 @@ def split_text(text, chunk_chars=CHUNK_CHARS):
         start = boundary
 
 
+def iter_document_chunks(documents, chunk_chars=CHUNK_CHARS, separator="\n\n"):
+    """Yield chunk strings from a *stream* of documents, memory stays bounded.
+
+    This is the streaming counterpart of ``split_text("\\n\\n".join(docs))`` and
+    is the reason a 40 GB corpus can now be tokenized at all: the caller never
+    materialises the corpus, and peak memory is ~`chunk_chars` characters
+    instead of the whole text (plus its doubled joined copy).
+
+    Two properties are preserved exactly, because either one breaking would
+    silently change the token ids:
+
+      * Documents are separated by `separator`, byte for byte what
+        ``"\\n\\n".join(docs)`` produces.
+      * Every yielded chunk is encoded as it would be inside the whole corpus,
+        so chunked ids equal serial ids. Pieces cut from one document use
+        `split_text`, which only ever cuts before a whitespace run.
+
+    A document is appended to a buffer until the buffer is big enough to cut,
+    then `split_text` drains it while keeping a tail: the tail starts at a safe
+    boundary, so the next document is appended to text that can still be
+    re-split correctly. The final flush uses the same rule, so a document that
+    spans the end of the corpus is not truncated.
+    """
+    buffer = ""
+    started = False
+    for document in documents:
+        # The separator belongs *between* documents, so it must be added before
+        # the document that follows it -- never after the last one. Appending it
+        # lazily keeps the stream byte-identical to "\n\n".join(docs).
+        buffer = buffer + separator + document if started else document
+        started = True
+        if len(buffer) < 2 * chunk_chars:
+            continue
+        # Cut everything except a tail that is still safely re-splittable.
+        pieces = list(split_text(buffer, chunk_chars))
+        # Hold back the last piece as the tail: it is small and ends on a safe
+        # boundary, so the next document continues it without a bad cut.
+        tail = pieces.pop() if pieces else ""
+        for piece in pieces:
+            yield piece
+        buffer = tail
+    if buffer:
+        yield from split_text(buffer, chunk_chars)
+
+
 def _boundary_before_separator(text, floor, end, separator):
     """Index where `separator` starts, searching backwards in text[floor:end].
 

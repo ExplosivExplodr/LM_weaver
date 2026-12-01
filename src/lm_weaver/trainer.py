@@ -110,6 +110,11 @@ def parse_args():
                           "~17x faster on large corpora (needs pip install tiktoken)")
     tok.add_argument("--vocab-size", type=int, default=32768,
                      help="BPE vocabulary size (default 32768, Qwen-scale)")
+    tok.add_argument("--vocab-chars", type=int, default=50_000_000,
+                     help="characters sampled from the corpus to LEARN the "
+                          "vocabulary (default 50M). The full corpus is always "
+                          "tokenized; this only bounds the training sample, so "
+                          "a 40 GB corpus never has to fit in RAM")
 
     train = parser.add_argument_group("training")
     train.add_argument("--lr", type=float)
@@ -289,6 +294,72 @@ def describe_source(args):
     return args.data or "train_data.txt"
 
 
+def iter_training_documents(args, announce=True):
+    """Yield the corpus as a stream of documents.
+
+    Used for Hugging Face corpora, where the whole dataset can be far larger
+    than RAM. Reading a local file still returns one string (it is already on
+    disk and the OS can page it), but a dataset is streamed row by row so a
+    40 GB corpus never has to be materialised -- which is what OOM-killed the
+    first FineWeb-Edu attempt at 180 GB RSS.
+
+    Returns None when the source is a local file, so the caller knows it can
+    use the simple in-memory path.
+    """
+    if not args.hf_dataset or os.path.exists(args.hf_dataset):
+        return None
+
+    from .hf_data import iter_document_corpus
+
+    want_documents = (
+        args.pretrain or args.text_field is not None or _hf_is_documents(args)
+    )
+    if not want_documents:
+        # Conversations are small and few; the existing loader is fine and
+        # returns completed chat template strings.
+        return None
+
+    if announce:
+        print(
+            f"STREAMING DOCUMENTS FROM {describe_source(args)} "
+            "(the corpus is never held in RAM)"
+        )
+    return iter_document_corpus(
+        args.hf_dataset,
+        config=args.hf_config,
+        split=args.hf_split,
+        max_examples=args.hf_max_examples,
+        text_field=args.text_field,
+        min_chars=args.min_chars,
+    )
+
+
+def sample_vocabulary_text(documents, max_chars):
+    """Concatenate documents until `max_chars`, for learning the vocabulary.
+
+    Learning merges needs a representative *sample*, not the whole corpus: a
+    few tens of MB already contains essentially every word that matters, and
+    `BPETokenizer.from_text` cost scales with distinct chunk types rather than
+    corpus length. Bounding the sample is what keeps vocabulary training cheap
+    on a 40 GB run.
+
+    Documents are joined with blank lines so the sample has the same shape as
+    the corpus, including the whitespace the tokenizer will actually see.
+    """
+    parts, total = [], 0
+    for document in documents:
+        parts.append(document)
+        total += len(document) + 2
+        if total >= max_chars:
+            break
+    text = "\n\n".join(parts)
+    print(
+        f"VOCABULARY SAMPLE: {len(text):,} chars from {len(parts):,} documents "
+        f"(limit {max_chars:,}; the full corpus is still tokenized)"
+    )
+    return text
+
+
 def load_corpus(raw_text, block_size, source="the dataset"):
     """Validate the corpus and measure its natural length.
 
@@ -323,13 +394,24 @@ def _default_token_path(args):
     return os.path.join(cache_dir, f"tokens-{digest}.bin")
 
 
-def _build_token_store(text, tokenizer, token_path, args, app_config):
-    """Tokenize `text` into `token_path` (reusing it when valid), then open it."""
-    from .parallel_encode import encode_parallel, split_text
+def _build_token_store(text, tokenizer, token_path, args, app_config,
+                       documents=None):
+    """Tokenize `text` into `token_path` (reusing it when valid), then open it.
+
+    Pass either `text` (a whole corpus in memory) or `documents` (an iterable
+    that streams the corpus). The streaming path is what makes a corpus larger
+    than RAM workable: chunks are pulled from the iterator and handed straight
+    to the encoder, so peak memory is a few chunks rather than the corpus.
+    """
+    from .parallel_encode import encode_parallel, iter_document_chunks, split_text
     from .token_store import TokenStore, write_tokens
 
+    streaming = documents is not None
     meta_path = token_path + ".meta"
-    expected_meta = str(len(text))
+    # A streamed corpus has no known length up front, so the cache key is the
+    # source description instead. That is enough to detect "different data" and
+    # avoids buffering the corpus just to measure it.
+    expected_meta = "stream:" + describe_source(args) if streaming else str(len(text))
 
     if os.path.exists(token_path) and os.path.getsize(token_path) > 0:
         cached = None
@@ -349,22 +431,42 @@ def _build_token_store(text, tokenizer, token_path, args, app_config):
 
     workers = args.tokenize_workers
     started = time.time()
-    state = {"last": 0.0}
+    state = {"last": 0.0, "chars": 0}
 
     def show(total):
-        # Print at most ~10 progress lines instead of one per chunk.
+        # Print at most ~10 progress lines instead of one per chunk. With a
+        # streamed corpus the character count is a running total, so progress
+        # is reported in tokens and MB/s rather than as a percentage.
         now = time.time()
-        if now - state["last"] < 2.0:
+        if now - state["last"] < 5.0:
             return
         state["last"] = now
-        pct = 100.0 * total / max(len(text), 1)
-        print(
-            f"  tokenized {total:,} tokens ({pct:5.1f}%) in "
-            f"{now - started:.0f}s",
-            flush=True,
-        )
+        elapsed = max(now - started, 1e-9)
+        if streaming:
+            chars = state["chars"]
+            print(
+                f"  tokenized {total:,} tokens from {chars / 1e6:.0f} MB "
+                f"({chars / 1e6 / elapsed:.1f} MB/s) in {elapsed:.0f}s",
+                flush=True,
+            )
+        else:
+            pct = 100.0 * total / max(len(text), 1)
+            print(
+                f"  tokenized {total:,} tokens ({pct:5.1f}%) in "
+                f"{elapsed:.0f}s",
+                flush=True,
+            )
 
-    chunks = split_text(text)
+    def counted(chunks):
+        # Track how much text has gone through, for the streaming progress line.
+        for chunk in chunks:
+            state["chars"] += len(chunk)
+            yield chunk
+
+    if streaming:
+        chunks = counted(iter_document_chunks(documents))
+    else:
+        chunks = split_text(text)
     encoded = encode_parallel(chunks, tokenizer, workers=workers)
     n_tokens = write_tokens(token_path, encoded, progress=show)
     elapsed = time.time() - started
@@ -373,7 +475,8 @@ def _build_token_store(text, tokenizer, token_path, args, app_config):
 
     if n_tokens == 0:
         raise SystemExit("ERROR: tokenizer produced no tokens for this corpus.")
-    mb = len(text) / 1e6
+    n_chars = state["chars"] if streaming else len(text)
+    mb = n_chars / 1e6
     print(
         f"TOKENIZED {n_tokens:,} tokens in {elapsed:.1f}s "
         f"({mb / max(elapsed, 1e-9):.2f} MB/s, "
@@ -460,24 +563,51 @@ def main():
     torch.manual_seed(app_config.seed)
 
     print(f"STAGE 1: IMPORTING TRAINING DATA FROM {describe_source(args)}...")
-    text = read_training_text(args)
-    n_chars = load_corpus(text, model_config.block_size, source=describe_source(args))
-    print(f"DATA CONFIGURED! TOTAL ANALYZED CHARS: {n_chars:,}")
+    # Stream a large dataset instead of materialising it. `text` stays None on
+    # that path, and the vocabulary is learned from a bounded sample.
+    documents = iter_training_documents(args)
+    if documents is not None:
+        vocab_text = sample_vocabulary_text(documents, args.vocab_chars)
+        n_chars = None  # unknown until the stream is drained
+        print(
+            "DATA CONFIGURED! STREAMING THE CORPUS -- total size is reported "
+            "after tokenizing."
+        )
+        # A generator is single-use: the vocabulary sample consumed it, so the
+        # corpus has to be re-opened for the tokenizing pass. This is a second
+        # read of the dataset, not a copy of it in RAM.
+        documents = iter_training_documents(args, announce=False)
+    else:
+        text = read_training_text(args)
+        n_chars = load_corpus(
+            text, model_config.block_size, source=describe_source(args)
+        )
+        vocab_text = text
+        print(f"DATA CONFIGURED! TOTAL ANALYZED CHARS: {n_chars:,}")
 
-    tokenizer = build_tokenizer(text, args.tokenizer, args.vocab_size)
+    tokenizer = build_tokenizer(vocab_text, args.tokenizer, args.vocab_size)
     model_config = model_config.replace(vocab_size=tokenizer.vocab_size)
     print(
         f"TOKENIZER: {type(tokenizer).__name__} | vocab={tokenizer.vocab_size:,}"
     )
+    if documents is not None:
+        del vocab_text  # only the sample is needed; the stream is re-read
 
     # -------------------------------------------------- tokenize to disk
     # The raw text is released as soon as its chunks have been handed to the
     # workers, so peak memory is a few chunks rather than the whole corpus.
     token_path = args.token_cache or _default_token_path(args)
-    store, n_tokens = _build_token_store(
-        text, tokenizer, token_path, args, app_config
-    )
-    del text  # the token file is the corpus from here on
+    if documents is not None:
+        store, n_tokens = _build_token_store(
+            None, tokenizer, token_path, args, app_config, documents=documents
+        )
+        if n_chars is None:
+            n_chars = 0  # reported from the tokenizer's own count below
+    else:
+        store, n_tokens = _build_token_store(
+            text, tokenizer, token_path, args, app_config
+        )
+        del text  # the token file is the corpus from here on
 
     # Hold out the tail of the corpus: a loss the model never trained on.
     n_split = int((1.0 - app_config.val_fraction) * n_tokens)

@@ -9,6 +9,7 @@ import random
 import shutil
 import sys
 import tempfile
+import tracemalloc
 import unittest
 
 import torch
@@ -49,9 +50,15 @@ from .model import (
     tokenizer_from_checkpoint,
     transformer_flops_per_token,
 )
-from .parallel_encode import encode_parallel, split_text
+from .parallel_encode import encode_parallel, iter_document_chunks, split_text
 from .token_store import TokenStore, write_tokens
-from .trainer import build_configs, build_tokenizer, load_corpus, parse_args
+from .trainer import (
+    build_configs,
+    build_tokenizer,
+    load_corpus,
+    parse_args,
+    sample_vocabulary_text,
+)
 
 TINY = ModelConfig(vocab_size=12, block_size=16, n_embd=32, n_head=2, n_layer=2)
 
@@ -545,6 +552,116 @@ class TestBPETokenizer(unittest.TestCase):
                     dict(counts), dict(Counter(zip(ids, ids[1:]))),
                     "incremental counts drifted from the true pair counts",
                 )
+
+
+class TestIterDocumentChunks(unittest.TestCase):
+    """Streaming a corpus must produce exactly the ids of the whole-corpus path.
+
+    This is the memory fix for large corpora: documents are yielded one at a
+    time instead of being joined into a single (doubled) string. The risk is
+    that a chunk boundary lands somewhere it never would have, changing the
+    tokenization -- so every case here compares against the joined-text ids.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        rng = random.Random(11)
+        words = ["the", "and", "ing", "tion", "cat", "dog", "hello", "world"]
+
+        def doc(n):
+            return " ".join(rng.choice(words) for _ in range(n))
+
+        cls.documents = {
+            "many small": [doc(rng.randint(5, 40)) for _ in range(400)],
+            "one huge": [doc(20000)],
+            "huge then small": [doc(12000), "short one", "another", doc(9000)],
+            "single": [doc(50)],
+            "unicode": ["héllo wörld 日本語 😀" for _ in range(300)],
+            "blank lines": ["alpha beta\n\ngamma delta" for _ in range(300)],
+        }
+        corpus = "\n\n".join(
+            d for docs in cls.documents.values() for d in docs
+        )
+        cls.tokenizer = BPETokenizer.from_text(corpus, vocab_size=600)
+
+    def _encode(self, chunks):
+        ids = []
+        for chunk in chunks:
+            ids.extend(self.tokenizer.encode(chunk))
+        return ids
+
+    def test_chunk_strings_rebuild_the_corpus(self):
+        # Byte-identical to "\n\n".join(docs): no document lost, no separator
+        # doubled or dropped at the seams.
+        for label, docs in self.documents.items():
+            streamed = "".join(iter_document_chunks(list(docs), chunk_chars=100))
+            self.assertEqual(streamed, "\n\n".join(docs), label)
+
+    def test_streamed_ids_equal_whole_corpus_ids(self):
+        """The invariant that makes streaming safe."""
+        for label, docs in self.documents.items():
+            whole = self.tokenizer.encode("\n\n".join(docs))
+            for chunk_chars in (40, 200, 3000):
+                streamed = self._encode(
+                    iter_document_chunks(iter(docs), chunk_chars=chunk_chars)
+                )
+                self.assertEqual(
+                    streamed, whole,
+                    f"{label} diverged at chunk_chars={chunk_chars}",
+                )
+
+    def test_matches_split_text_on_joined_corpus(self):
+        # The streaming path and the in-memory path must agree exactly.
+        for label, docs in self.documents.items():
+            joined = "\n\n".join(docs)
+            for chunk_chars in (40, 500):
+                self.assertEqual(
+                    self._encode(iter_document_chunks(iter(docs), chunk_chars)),
+                    self._encode(split_text(joined, chunk_chars)),
+                    label,
+                )
+
+    def test_peak_memory_does_not_grow_with_corpus(self):
+        """The point of streaming: bounded memory, not proportional to corpus."""
+        def documents(count):
+            # Yielded lazily; nothing ever builds a list of them.
+            for _ in range(count):
+                yield " ".join(["word"] * 200)
+
+        def peak(count, chunk_chars=20000):
+            tracemalloc.start()
+            try:
+                total = sum(len(c) for c in iter_document_chunks(
+                    documents(count), chunk_chars=chunk_chars))
+                return max(tracemalloc.get_traced_memory()[1], 0), total
+            finally:
+                tracemalloc.stop()
+
+        small_peak, small_total = peak(200)
+        big_peak, big_total = peak(2000)
+        # 10x the corpus (and 10x the text streamed) must not cost 10x memory.
+        self.assertGreater(big_total, 9 * small_total)
+        self.assertLess(big_peak, 3 * small_peak)
+
+    def test_empty_stream_yields_nothing(self):
+        self.assertEqual(list(iter_document_chunks(iter([]))), [])
+
+
+class TestSampleVocabularyText(unittest.TestCase):
+    """Vocabulary training must read a bounded sample, not the whole corpus."""
+
+    def test_stops_at_the_limit(self):
+        documents = (f"document number {i} with some text" for i in range(10000))
+        text = sample_vocabulary_text(documents, max_chars=500)
+        self.assertGreaterEqual(len(text), 500)
+        # Bounded: it must not have consumed all 10000 documents.
+        self.assertLess(len(text), 500 + 200)
+
+    def test_joins_with_blank_lines(self):
+        # The sample must look like the corpus, so merges are learned on the
+        # same whitespace the real tokenizing pass will see.
+        text = sample_vocabulary_text(iter(["a", "b"]), max_chars=1000)
+        self.assertEqual(text, "a\n\nb")
 
 
 class TestTiktokenBPETokenizer(unittest.TestCase):

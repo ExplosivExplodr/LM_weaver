@@ -108,6 +108,40 @@ conversation -- dialogue wins. `--hf-config sample-10BT` is ~10B tokens, which
 is a reasonable start for a model of a few hundred million parameters; the
 `default` config is ~1.3T and streams, so it never lands fully on disk.
 
+#### Large corpora are streamed, not loaded
+
+A web corpus does not fit in RAM, so pretraining datasets are **streamed**:
+documents are read row by row and tokenized straight to the token file, and the
+corpus is never held in memory. Previously the whole dataset was joined into one
+string before tokenizing, which needed it twice over (the list of documents plus
+the joined copy) -- sample-10BT is ~40 GB of text, so a run was OOM-killed at
+180 GB RSS before it ever reached the GPU.
+
+Two things follow from that, and both matter:
+
+* **The vocabulary is learned from a bounded sample.** `--vocab-chars` (default
+  50M) caps how much text is read to learn BPE merges. A few tens of MB already
+  contains essentially every word that matters, and the full corpus is *still*
+  tokenized in full -- the sample only bounds vocabulary training.
+* **Token ids are unchanged.** Chunks are cut with the same rule as the
+  in-memory path, and streamed output is byte-identical to
+  `split_text("\\n\\n".join(documents))`. This is covered by tests that compare
+  against whole-corpus encoding, so switching to streaming does not silently
+  change your data.
+
+Peak memory during tokenizing is a few chunks, not the corpus. The token cache
+is keyed on the source description (`stream:<dataset> split=...`) rather than a
+character count, and is reused by every later run on the same data.
+
+```bash
+# streams 10B tokens without ever loading them; look for "STREAMING DOCUMENTS"
+python3 trainer.py --hf-dataset HuggingFaceFW/fineweb-edu \
+    --hf-config sample-10BT --pretrain \
+    --tokenizer tiktoken --vocab-chars 50000000 \
+    --preset modern --n-embd 1536 --n-head 12 --n-layer 16 \
+    --block-size 2048 --vocab-size 32768 --batch-size 24 --steps 70000
+```
+
 `--hf-max-examples` still applies, but for pretraining it counts *documents*,
 so the useful knob there is `--min-chars` plus however many steps you run.
 
