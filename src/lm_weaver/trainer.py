@@ -133,7 +133,9 @@ def parse_args():
                        help="how many times each token is seen per epoch "
                             "(replaces --shuffle-repeats; no extra memory)")
     train.add_argument("--tokenize-workers", type=int,
-                       help="processes used to tokenize (default: all cores)")
+                       help="processes used to tokenize (default: min(cores, 8); "
+                            "throughput plateaus past ~4, so more usually does "
+                            "not help)")
     train.add_argument("--token-cache", default=None,
                        help="reuse/keep the token file at this path")
     train.add_argument("--reuse-tokens", action="store_true",

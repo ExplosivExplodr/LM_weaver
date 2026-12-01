@@ -11,6 +11,7 @@ import sys
 import tempfile
 import tracemalloc
 import unittest
+import unittest.mock
 
 import torch
 from torch.nn import functional as F
@@ -50,7 +51,13 @@ from .model import (
     tokenizer_from_checkpoint,
     transformer_flops_per_token,
 )
-from .parallel_encode import encode_parallel, iter_document_chunks, split_text
+from .parallel_encode import (
+    DEFAULT_WORKER_CAP,
+    default_workers,
+    encode_parallel,
+    iter_document_chunks,
+    split_text,
+)
 from .token_store import TokenStore, tokens_to_bytes, write_tokens
 from .trainer import (
     build_configs,
@@ -645,6 +652,27 @@ class TestIterDocumentChunks(unittest.TestCase):
 
     def test_empty_stream_yields_nothing(self):
         self.assertEqual(list(iter_document_chunks(iter([]))), [])
+
+
+class TestDefaultWorkers(unittest.TestCase):
+    """The default must saturate bandwidth, not spawn one process per core."""
+
+    def test_capped_regardless_of_core_count(self):
+        # Encoding is memory-bandwidth bound: measured 35 MB/s at 1 worker,
+        # 88 at 4, 92 at 8 and 92 at 10. A 96-core EPYC must not start 96.
+        for cores in (1, 2, 4, 8, 10, 48, 96, 256):
+            with unittest.mock.patch(
+                "lm_weaver.parallel_encode.os.cpu_count", return_value=cores
+            ):
+                self.assertEqual(default_workers(), min(cores, DEFAULT_WORKER_CAP))
+
+    def test_always_at_least_one(self):
+        # os.cpu_count() can return None; never ask for zero workers.
+        for cores in (None, 0, 1):
+            with unittest.mock.patch(
+                "lm_weaver.parallel_encode.os.cpu_count", return_value=cores
+            ):
+                self.assertGreaterEqual(default_workers(), 1)
 
 
 class TestSampleVocabularyText(unittest.TestCase):

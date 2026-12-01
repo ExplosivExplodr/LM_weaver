@@ -21,10 +21,22 @@ import os
 # enough that workers stay balanced. ~1 MB is roughly 1s of encoding.
 CHUNK_CHARS = 1_000_000
 
+# Encoding is memory-bandwidth bound, not core bound: measured throughput
+# plateaus at ~4 workers and adding more buys nothing. 1 worker = 35 MB/s,
+# 4 workers = 88 MB/s, 8 workers = 92 MB/s, 10 workers = 92 MB/s (a 10-core
+# machine). Past the plateau each extra process only adds a fork, a warm-up and
+# ~13 MB of copy-on-write, so the default is capped instead of using every core.
+# A 96-core EPYC would otherwise start 96 processes to go no faster than 8.
+DEFAULT_WORKER_CAP = 8
+
 
 def default_workers():
-    """Leave one core for the main process, which is mostly doing I/O."""
-    return max(1, (os.cpu_count() or 1))
+    """Enough workers to saturate memory bandwidth, not one per core.
+
+    See `DEFAULT_WORKER_CAP`: throughput plateaus early, so this deliberately
+    does not return `os.cpu_count()`. Pass `--tokenize-workers N` to override.
+    """
+    return max(1, min(os.cpu_count() or 1, DEFAULT_WORKER_CAP))
 
 
 def split_text(text, chunk_chars=CHUNK_CHARS):

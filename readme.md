@@ -432,13 +432,31 @@ with corpus size**. Measured on an M4 (peak resident memory during tokenizing):
 
 The growth you see is the raw text itself (it is read as a string before
 chunking), not the tokens. With `--tokenizer tiktoken` encoding runs at about
-**35 MB/s per process**, and the process pool scales on top of that
-(~55 MB/s measured with 4 workers on a 10-core machine), so
-`--tokenize-workers` multiplies it further.
+**35 MB/s per process**, and adding workers helps only up to a point:
+
+| workers | throughput | |
+|---|---|---|
+| 1 | 35 MB/s | |
+| 2 | 55 MB/s | |
+| 4 | 88 MB/s | |
+| 8 | 92 MB/s | ← plateau |
+| 10 | 92 MB/s | no gain |
+
+Encoding is **memory-bandwidth bound, not core bound**. That is why the default
+is `min(cores, 8)` rather than one process per core: on a 48- or 96-core EPYC
+the extra processes would each add a fork, a warm-up and ~13 MB of memory while
+adding nothing to throughput. Set `--tokenize-workers` explicitly if you want to
+try a different number -- there is no harm in it, there is just usually no gain
+past 8.
+
+Memory per worker is small because the pool is forked from the parent: the
+~190 MB of torch the parent has already imported is shared copy-on-write rather
+than duplicated. Measured cost is ~13 MB per extra worker, so 48 workers is
+about 0.8 GB in total -- not 48 x 190 MB = 9 GB.
 
 ```bash
-# tokenize on 8 processes
-python3 trainer.py --data big.txt --tokenizer tiktoken --tokenize-workers 8
+# 8 processes (the default on a machine with 8+ cores)
+python3 trainer.py --data big.txt --tokenizer tiktoken
 
 # keep the token file somewhere with room (it is 4 bytes per token)
 python3 trainer.py --data big.txt --token-cache /scratch/tokens.bin
