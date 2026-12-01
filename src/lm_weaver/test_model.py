@@ -3,6 +3,9 @@
     python3 -m pytest test_model.py -q
     python3 test_model.py
 """
+import os
+import shutil
+import sys
 import tempfile
 import unittest
 
@@ -10,6 +13,21 @@ import torch
 from torch.nn import functional as F
 
 from . import hf_data
+from .chat_format import (
+    ASSISTANT_MARKER,
+    CONVERSATION_END,
+    CONVERSATION_START,
+    SPECIAL_TOKENS,
+    SYSTEM_MARKER,
+    THINK_END,
+    THINK_START,
+    USER_MARKER,
+    render_base_text,
+    render_conversation,
+    render_prompt,
+    split_reasoning,
+)
+from .finetune import ChatTokenWrapper, expand_model
 from .hf_data import example_to_text
 from .model import (
     AppConfig,
@@ -23,6 +41,9 @@ from .model import (
     tokenizer_from_checkpoint,
     transformer_flops_per_token,
 )
+from .parallel_encode import encode_parallel, split_text
+from .token_store import TokenStore, write_tokens
+from .trainer import build_configs, load_corpus, parse_args
 
 TINY = ModelConfig(vocab_size=12, block_size=16, n_embd=32, n_head=2, n_layer=2)
 
@@ -673,6 +694,440 @@ class TestModernArchitecture(unittest.TestCase):
         w2_std = model.blocks[0].ffwd.w2.weight.std().item()
         w1_std = model.blocks[0].ffwd.w1.weight.std().item()
         self.assertLess(w2_std, w1_std)
+
+
+def _fake_args(**overrides):
+    """Parse an empty command line, then apply overrides.
+
+    Using the real parser means these tests cannot drift out of sync with the
+    flags that actually exist.
+    """
+    argv = sys.argv
+    sys.argv = ["trainer"]
+    try:
+        args = parse_args()
+    finally:
+        sys.argv = argv
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    return args
+
+
+class TestTokenStore(unittest.TestCase):
+    """The on-disk token store and the parallel encoder.
+
+    These guard the parts that would silently corrupt training data: a wrong
+    split point, an off-by-one in the next-token shift, or a token file that
+    disagrees with a plain in-memory encode.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _text(self):
+        return (
+            "User: hello there" + "\n" + "Bot: hi! how are you?" + "\n\n"
+            "User: fine thanks" + "\n" + "Bot: 日本語 and héllo 世界 😀" # had to find an edge case, came up with this
+            + "\n\n" + "User: bye"
+        )
+
+    def test_write_then_read_round_trips(self):
+        path = os.path.join(self.tmp, "t.bin")
+        ids = [5, 17, 300, 0, 65536]
+        n = write_tokens(path, [ids[:2], [], ids[2:]])
+        self.assertEqual(n, len(ids))
+        store = TokenStore.open(path)
+        self.assertEqual(store.length, len(ids))
+        self.assertEqual(store.read(0, len(ids)).tolist(), ids)
+
+    def test_file_is_raw_int32(self):
+        # Documented format: no header, 4 bytes per token.
+        path = os.path.join(self.tmp, "t.bin")
+        write_tokens(path, [[1, 2, 3]])
+        self.assertEqual(os.path.getsize(path), 12)
+
+    def test_batch_y_is_x_shifted_by_one(self):
+        path = os.path.join(self.tmp, "t.bin")
+        write_tokens(path, [list(range(200))])
+        store = TokenStore.open(path)
+        generator = torch.Generator().manual_seed(0)
+        x, y = store.batch(4, 8, generator)
+        self.assertEqual(tuple(x.shape), (4, 8))
+        self.assertEqual(tuple(y.shape), (4, 8))
+        for row in range(4):
+            self.assertEqual(x[row][1:].tolist(), y[row][:-1].tolist())
+
+    def test_batch_never_reads_past_the_window(self):
+        # The train/val split relies on the window actually containing the
+        # samples: a slice reading outside it would leak validation text.
+        path = os.path.join(self.tmp, "t.bin")
+        write_tokens(path, [list(range(100))])
+        store = TokenStore.open(path)
+        generator = torch.Generator().manual_seed(1)
+        for _ in range(20):
+            x, _ = store.batch(8, 4, generator, offset=90, limit=10)
+            self.assertGreaterEqual(int(x.min()), 90)
+            self.assertLessEqual(int(x.max()), 99)
+
+    def test_tail_of_file_still_returns_a_full_batch(self):
+        path = os.path.join(self.tmp, "t.bin")
+        write_tokens(path, [list(range(10))])
+        store = TokenStore.open(path)
+        x, y = store.batch(2, 8, torch.Generator().manual_seed(0))
+        self.assertEqual(tuple(x.shape), (2, 8))
+
+    def test_split_text_is_lossless(self):
+        # Rejoining the pieces must give back the original text exactly.
+        text = self._text() * 50
+        for size in (1, 7, 100, 1000):
+            self.assertEqual("".join(split_text(text, size)), text)
+
+    def test_split_text_never_cuts_a_word(self):
+        text = "\n".join("word%d other%d" % (i, i) for i in range(500))
+        for piece in split_text(text, 200):
+            # A piece is a run of whole lines, so it ends at a newline unless
+            # it is the final piece.
+            if not piece.endswith("\n"):
+                self.assertTrue(text.endswith(piece))
+
+    def test_parallel_encode_matches_single_process(self):
+        # The core correctness claim: tokenizing in chunks on several
+        # processes yields exactly the same ids as one big encode.
+        text = self._text() * 200
+        tokenizer = BPETokenizer.from_text(text, vocab_size=300)
+        whole = tokenizer.encode(text)
+        for workers in (1, 2):
+            ids = [
+                i
+                for chunk_ids in encode_parallel(
+                    split_text(text, 500), tokenizer, workers=workers
+                )
+                for i in chunk_ids
+            ]
+            self.assertEqual(ids, whole, f"workers={workers}")
+
+    def test_store_matches_in_memory_encode(self):
+        text = self._text() * 100
+        tokenizer = BPETokenizer.from_text(text, vocab_size=300)
+        path = os.path.join(self.tmp, "t.bin")
+        encoded = encode_parallel(split_text(text, 400), tokenizer, workers=1)
+        n = write_tokens(path, encoded)
+        store = TokenStore.open(path)
+        self.assertEqual(n, len(tokenizer.encode(text)))
+        self.assertEqual(
+            store.read(0, store.length).tolist(), tokenizer.encode(text)
+        )
+
+
+class TestCorpusMemory(unittest.TestCase):
+    """The corpus must not be duplicated in memory (the OOM bug)."""
+
+    def test_load_corpus_does_not_expand_text(self):
+        text = "User: a\nBot: b" * 500
+        # Returns a length, not a 120x concatenated string.
+        size = load_corpus(text, block_size=8)
+        self.assertEqual(size, len(text.strip()))
+
+    def test_load_corpus_rejects_short_text(self):
+        with self.assertRaises(SystemExit):
+            load_corpus("hi", block_size=100)
+
+    def test_shuffle_repeats_maps_onto_data_repeats(self):
+        # The deprecated flag must not resurrect the RAM blowup; it only
+        # changes how often tokens are seen.
+        args = _fake_args(shuffle_repeats=7, data_repeats=None)
+        _model_config, app_config = build_configs(args)
+        self.assertEqual(app_config.data_repeats, 7)
+
+    def test_data_repeats_is_the_default_single_pass(self):
+        args = _fake_args(shuffle_repeats=None, data_repeats=None)
+        _model_config, app_config = build_configs(args)
+        self.assertEqual(app_config.data_repeats, 1)
+
+
+class TestChunkSplitting(unittest.TestCase):
+    """The fast chunker must match the original per-character loop exactly.
+
+    The learned merges are saved in every checkpoint, so a change in how text is
+    split into chunks silently changes the vocabulary. This pins the behaviour.
+    """
+
+    @staticmethod
+    def _original(text):
+        # The pre-optimisation implementation, kept as the reference.
+        chunks, current = [], ""
+        for char in text:
+            if char.isspace():
+                if current:
+                    chunks.append(current)
+                current = char
+            else:
+                current += char
+        if current:
+            chunks.append(current)
+        return [list(c.encode("utf-8")) for c in chunks if c]
+
+    def test_matches_original_on_edge_cases(self):
+        cases = [
+            "", " ", "  ", "\n", "\n\n", "a", " a", "  a", "a ", "a  ", " a ",
+            "a b", "a  b", "a\n\nb", "\n\na", "a\n\n", "  lead", "trail  ",
+            "a\tb", "\ta", "a\n", "a\r\nb", "the cat sat on the mat",
+            "héllo wörld 日本語 😀", "word\u00a0nbsp", "a\u2003b",
+            "x" * 50 + " " * 10 + "y", " " * 100, "a b c d e f", "\n \n \n",
+        ]
+        for text in cases:
+            self.assertEqual(
+                BPETokenizer._to_chunks(text, True), self._original(text),
+                f"chunking differs for {text!r}",
+            )
+
+    def test_matches_original_on_random_whitespace(self):
+        import random
+
+        rng = random.Random(1234)
+        alphabet = ["a", "b", " ", "\n", "\t", "\u00a0", "日", "  "]
+        for _ in range(200):
+            text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 25)))
+            self.assertEqual(
+                BPETokenizer._to_chunks(text, True), self._original(text),
+                f"chunking differs for {text!r}",
+            )
+
+    def test_pre_split_off_keeps_one_chunk(self):
+        self.assertEqual(BPETokenizer._to_chunks("a b c", False), [[97, 32, 98, 32, 99]])
+        self.assertEqual(BPETokenizer._to_chunks("", False), [[]])
+
+
+class TestBPETrainingIsDeterministic(unittest.TestCase):
+    """Training must give identical merges however counting is split.
+
+    `workers` hands the initial pair count to a process pool; counts are
+    commutative sums, so the vocabulary may not depend on the split.
+    """
+
+    TEXT = (
+        "the quick brown fox jumps over the lazy dog. "
+        "the quick brown fox is quick and the dog is lazy. "
+        "quick quick brown brown fox fox jumps jumps. "
+    )
+
+    def test_worker_count_does_not_change_merges(self):
+        # A pool is only used past 2000 chunks, so repeat the text until the
+        # parallel path is exercised for real.
+        big = self.TEXT * 120
+        parallel = BPETokenizer.from_text(big, vocab_size=300, workers=4)
+        serial = BPETokenizer.from_text(big, vocab_size=300, workers=1)
+        self.assertEqual(parallel.merges, serial.merges)
+        self.assertGreater(len(serial.merges), 5)
+
+    def test_same_text_same_merges_twice(self):
+        first = BPETokenizer.from_text(self.TEXT, vocab_size=280)
+        second = BPETokenizer.from_text(self.TEXT, vocab_size=280)
+        self.assertEqual(first.merges, second.merges)
+class TestChatFormat(unittest.TestCase):
+    """The chat template is the contract between fine-tuning and inference."""
+
+    def test_conversation_is_delimited_and_ordered(self):
+        text = render_conversation([
+            ("system", "Be brief."),
+            ("user", "hi"),
+            ("assistant", "Hello!"),
+        ])
+        self.assertTrue(text.startswith(CONVERSATION_START))
+        self.assertTrue(text.endswith(CONVERSATION_END))
+        # Order matters: a system prompt must precede the first user turn.
+        self.assertLess(text.index(SYSTEM_MARKER), text.index(USER_MARKER))
+        self.assertLess(text.index(USER_MARKER), text.index(ASSISTANT_MARKER))
+
+    def test_prompt_is_a_prefix_of_the_training_string(self):
+        # If the prompt is not a prefix, the model is asked to continue from a
+        # state it never saw during training.
+        full = render_conversation([("user", "hi"), ("assistant", "Hello!")])
+        prompt = render_prompt([("user", "hi")])
+        self.assertTrue(prompt.endswith(ASSISTANT_MARKER))
+        self.assertNotIn(CONVERSATION_END, prompt)
+        self.assertTrue(full.startswith(prompt))
+
+    def test_prompt_labels_previous_assistant_turns(self):
+        prompt = render_prompt([
+            ("user", "hi"),
+            ("assistant", "Hello!"),
+            ("user", "bye"),
+        ])
+        before_answer = prompt.split(ASSISTANT_MARKER + "Hello!")[0]
+        self.assertEqual(before_answer.count(USER_MARKER), 1)
+
+    def test_think_prompt_opens_a_reasoning_block(self):
+        prompt = render_prompt([("user", "2+2?")], think=True)
+        self.assertTrue(prompt.endswith(THINK_START))
+        self.assertNotIn(ASSISTANT_MARKER, prompt)
+
+    def test_reasoning_block_precedes_the_answer(self):
+        text = render_conversation(
+            [("user", "q"), ("assistant", "a")], reasoning={1: "working"}
+        )
+        self.assertIn(f"{THINK_START}working{THINK_END}", text)
+        self.assertLess(text.index(THINK_END), text.index(ASSISTANT_MARKER + "a"))
+
+    def test_base_text_has_no_special_tokens(self):
+        text = render_base_text([("user", "hi"), ("assistant", "hello")])
+        self.assertEqual(text, "User: hi\nBot: hello")
+        for marker in SPECIAL_TOKENS:
+            self.assertNotIn(marker, text)
+
+
+class TestReasoningSplit(unittest.TestCase):
+    """One converter handles plain chat, think blocks and GSM8K-style traces."""
+
+    def test_think_block(self):
+        reasoning, answer = split_reasoning("<|think|>why<|/think|>42")
+        self.assertEqual(reasoning, "why")
+        self.assertEqual(answer, "42")
+
+    def test_hash_separator(self):
+        reasoning, answer = split_reasoning("2 plus 2 is 4\n#### 4")
+        self.assertEqual(reasoning, "2 plus 2 is 4")
+        self.assertEqual(answer, "4")
+
+    def test_plain_chat_has_no_reasoning(self):
+        reasoning, answer = split_reasoning("Just a reply")
+        self.assertEqual(reasoning, "")
+        self.assertEqual(answer, "Just a reply")
+
+    def test_prefer_reasoning_false_keeps_everything(self):
+        reasoning, answer = split_reasoning("working\n#### 4", prefer_reasoning=False)
+        self.assertEqual(reasoning, "")
+        self.assertEqual(answer, "working\n4")
+
+
+
+class TestChatTokenWrapper(unittest.TestCase):
+    """Markers must be single atomic ids, and never leak into normal text."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.base = BPETokenizer.from_text(
+            "User: hi\nBot: hello there\nHow are you doing today?", vocab_size=300
+        )
+
+    def test_markers_are_single_ids(self):
+        tokenizer = ChatTokenWrapper(self.base)
+        self.assertEqual(
+            tokenizer.vocab_size, self.base.vocab_size + len(SPECIAL_TOKENS)
+        )
+        for marker, token_id in tokenizer.ids.items():
+            self.assertEqual(tokenizer.encode(marker), [token_id])
+            self.assertGreaterEqual(token_id, self.base.vocab_size)
+
+    def test_round_trip_preserves_text(self):
+        tokenizer = ChatTokenWrapper(self.base)
+        text = render_conversation([
+            ("user", "hi \U0001F600"),
+            ("assistant", "hello\nthere"),
+        ])
+        self.assertEqual(tokenizer.decode(tokenizer.encode(text)), text)
+
+    def test_markers_cost_fewer_tokens_than_raw_bytes(self):
+        tokenizer = ChatTokenWrapper(self.base)
+        self.assertEqual(len(tokenizer.encode(USER_MARKER)), 1)
+        self.assertGreater(len(self.base.encode(USER_MARKER)), 1)
+
+    def test_base_ids_unchanged(self):
+        # Fine-tuning must not renumber the base vocabulary, or the pretrained
+        # embedding rows would stop corresponding to their tokens.
+        tokenizer = ChatTokenWrapper(self.base)
+        self.assertEqual(tokenizer.encode("hello there"),
+                         self.base.encode("hello there"))
+
+    def test_stop_ids_exclude_the_think_marker(self):
+        # The reasoning prompt *ends* with THINK_START, so treating it as a stop
+        # id would end generation before the first token.
+        tokenizer = ChatTokenWrapper(self.base, reasoning=True)
+        self.assertNotIn(tokenizer.ids[THINK_START], tokenizer.stop_ids())
+        self.assertIn(tokenizer.ids[CONVERSATION_END], tokenizer.stop_ids())
+        self.assertIn(tokenizer.ids[USER_MARKER], tokenizer.stop_ids())
+
+    def test_checkpoint_round_trip(self):
+        tokenizer = ChatTokenWrapper(self.base, reasoning=True)
+        restored = ChatTokenWrapper.from_dict(tokenizer.to_dict())
+        self.assertEqual(restored.vocab_size, tokenizer.vocab_size)
+        self.assertEqual(restored.ids, tokenizer.ids)
+        self.assertTrue(restored.reasoning)
+        text = render_prompt([("user", "hi")], think=True)
+        self.assertEqual(restored.decode(restored.encode(text)), text)
+
+    def test_wrapper_survives_save_and_load(self):
+        tokenizer = ChatTokenWrapper(self.base, reasoning=True)
+        config = TINY.replace(vocab_size=tokenizer.vocab_size)
+        model = ScratchLanguageModel(config)
+        directory = tempfile.mkdtemp()
+        path = os.path.join(directory, "chat.pth")
+        try:
+            save_checkpoint(path, model, tokenizer, AppConfig())
+            restored = tokenizer_from_checkpoint(load_checkpoint(path))
+            self.assertIsInstance(restored, ChatTokenWrapper)
+            self.assertEqual(restored.ids, tokenizer.ids)
+            self.assertTrue(restored.reasoning)
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+
+
+class TestModelExpansion(unittest.TestCase):
+    """Growing the vocabulary must keep the base model's weights."""
+
+    NEW_VOCAB = TINY.vocab_size + len(SPECIAL_TOKENS)
+
+    def test_old_rows_are_preserved(self):
+        base = ScratchLanguageModel(TINY)
+        grown = expand_model(base, TINY, self.NEW_VOCAB)
+        self.assertEqual(grown.config.vocab_size, self.NEW_VOCAB)
+        torch.testing.assert_close(
+            grown.token_embedding_table.weight[: TINY.vocab_size],
+            base.token_embedding_table.weight,
+        )
+
+    def test_new_rows_are_not_all_equal(self):
+        # Identical (e.g. all-zero) new rows are indistinguishable to the model
+        # and it can fail to ever emit the marker it needs in order to stop.
+        base = ScratchLanguageModel(TINY)
+        grown = expand_model(base, TINY, self.NEW_VOCAB)
+        new_rows = grown.token_embedding_table.weight[TINY.vocab_size:].detach()
+        self.assertGreater(float(new_rows.std()), 0.0)
+
+    def test_non_vocab_parameters_are_untouched(self):
+        base = ScratchLanguageModel(TINY)
+        grown = expand_model(base, TINY, self.NEW_VOCAB)
+        for name, value in base.state_dict().items():
+            if "token_embedding" in name or "lm_head" in name:
+                continue
+            torch.testing.assert_close(grown.state_dict()[name], value)
+
+    def test_untied_head_is_also_grown(self):
+        config = TINY.replace(tie_embeddings=False)
+        base = ScratchLanguageModel(config)
+        grown = expand_model(base, config, config.vocab_size + len(SPECIAL_TOKENS))
+        torch.testing.assert_close(
+            grown.lm_head.weight[: config.vocab_size], base.lm_head.weight
+        )
+
+    def test_rejects_a_shrinking_vocabulary(self):
+        base = ScratchLanguageModel(TINY)
+        with self.assertRaises(ValueError):
+            expand_model(base, TINY, TINY.vocab_size)
+
+    def test_expanded_model_runs_forward(self):
+        base = ScratchLanguageModel(TINY)
+        grown = expand_model(base, TINY, self.NEW_VOCAB)
+        x = torch.randint(0, TINY.vocab_size, (2, TINY.block_size))
+        logits, loss = grown(x, x)
+        self.assertEqual(logits.shape[-1], self.NEW_VOCAB)
+        self.assertTrue(torch.isfinite(loss))
+
+
+
 
 
 if __name__ == "__main__":

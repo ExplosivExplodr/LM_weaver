@@ -7,7 +7,6 @@
 #   python3 trainer.py --data my.txt --out a.pth --temp 0.7 --top-k 40
 #   python3 trainer.py --list-presets
 import os
-import random
 import time
 from argparse import ArgumentParser
 
@@ -111,7 +110,19 @@ def parse_args():
     train.add_argument("--no-bias", action="store_true", help="disable bias terms")
     train.add_argument("--eval-every", type=int, default=250)
     train.add_argument("--eval-iters", type=int, default=20)
-    train.add_argument("--shuffle-repeats", type=int, help="corpus duplication")
+    train.add_argument("--shuffle-repeats", type=int,
+                       help="DEPRECATED, expands the corpus in RAM: use "
+                            "--data-repeats instead")
+    train.add_argument("--data-repeats", type=int,
+                       help="how many times each token is seen per epoch "
+                            "(replaces --shuffle-repeats; no extra memory)")
+    train.add_argument("--tokenize-workers", type=int,
+                       help="processes used to tokenize (default: all cores)")
+    train.add_argument("--token-cache", default=None,
+                       help="reuse/keep the token file at this path")
+    train.add_argument("--reuse-tokens", action="store_true",
+                       help="reuse the cached token file even if the corpus "
+                            "changed (fast, but verify your data)")
     train.add_argument("--val-fraction", type=float)
 
     gen = parser.add_argument_group("generation (saved in the checkpoint)")
@@ -131,6 +142,15 @@ def build_configs(args):
         "n_layer": args.n_layer,
         "dropout": args.dropout,
     }
+    # --shuffle-repeats is the old RAM-hungry spelling; accept it so existing
+    # commands keep working, but never expand the corpus in memory again.
+    repeats = args.data_repeats
+    if args.shuffle_repeats is not None:
+        repeats = args.shuffle_repeats
+        print(
+            "NOTE: --shuffle-repeats is deprecated and no longer duplicates "
+            "the corpus in RAM.\n      Using it as --data-repeats instead."
+        )
     app_changes = {
         "lr": args.lr,
         "min_lr": args.min_lr,
@@ -138,7 +158,7 @@ def build_configs(args):
         "batch_size": args.batch_size,
         "weight_decay": args.weight_decay,
         "grad_clip": args.grad_clip,
-        "shuffle_repeats": args.shuffle_repeats,
+        "data_repeats": repeats,
         "val_fraction": args.val_fraction,
         "temperature": args.temperature,
         "top_k": args.top_k,
@@ -209,11 +229,14 @@ def describe_source(args):
     return args.data or "train_data.txt"
 
 
-def load_corpus(raw_text, block_size, repeats, seed, source="the dataset"):
-    """Duplicate the corpus with reshuffled dialogue turns.
+def load_corpus(raw_text, block_size, source="the dataset"):
+    """Validate the corpus and measure its natural length.
 
-    The shuffles do not add knowledge; they expose the model to the same
-    exchanges in different orders so it sees more context variations.
+    This used to duplicate the whole text `shuffle_repeats` times in memory,
+    which is what made a large corpus run out of RAM before training started.
+    Shuffling no longer needs a copy of the text at all -- batches are drawn at
+    random offsets from the token file -- so all that is left to do here is
+    check the text is usable and report its size.
     """
     raw_text = raw_text.strip()
     if len(raw_text) <= block_size:
@@ -221,14 +244,101 @@ def load_corpus(raw_text, block_size, repeats, seed, source="the dataset"):
             f"\nCRITICAL ERROR: {source} is empty or too short.\n"
             f"It needs more than block_size={block_size} characters."
         )
+    return len(raw_text)
 
-    rng = random.Random(seed)
-    base_turns = raw_text.split("\n\n")
-    dialogues = []
-    for _ in range(max(repeats, 1)):
-        rng.shuffle(base_turns)
-        dialogues.append("\n\n".join(base_turns))
-    return "\n\n".join(dialogues)
+
+def _default_token_path(args):
+    """Where to cache the tokenized corpus for this run's data + tokenizer.
+
+    The name includes a hash of the source description, tokenizer and vocab
+    size so a stale cache is never silently reused for different data.
+    """
+    import hashlib
+    import tempfile
+
+    key = f"{describe_source(args)}|{args.tokenizer}|{args.vocab_size}"
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+    cache_dir = os.path.join(tempfile.gettempdir(), "lm_weaver_tokens")
+    os.makedirs(cache_dir, exist_ok=True)
+    return os.path.join(cache_dir, f"tokens-{digest}.bin")
+
+
+def _build_token_store(text, tokenizer, token_path, args, app_config):
+    """Tokenize `text` into `token_path` (reusing it when valid), then open it."""
+    from .parallel_encode import encode_parallel, split_text
+    from .token_store import TokenStore, write_tokens
+
+    meta_path = token_path + ".meta"
+    expected_meta = str(len(text))
+
+    if os.path.exists(token_path) and os.path.getsize(token_path) > 0:
+        cached = None
+        if os.path.exists(meta_path):
+            with open(meta_path, "r", encoding="utf-8") as handle:
+                cached = handle.read().strip()
+        if args.reuse_tokens or cached == expected_meta:
+            store = TokenStore.open(token_path)
+            print(
+                f"REUSING TOKEN CACHE: {token_path} "
+                f"({store.length:,} tokens). Delete it to re-tokenize."
+            )
+            return store, store.length
+        print(
+            "TOKEN CACHE IS STALE (corpus or tokenizer changed), rebuilding..."
+        )
+
+    workers = args.tokenize_workers
+    started = time.time()
+    state = {"last": 0.0}
+
+    def show(total):
+        # Print at most ~10 progress lines instead of one per chunk.
+        now = time.time()
+        if now - state["last"] < 2.0:
+            return
+        state["last"] = now
+        pct = 100.0 * total / max(len(text), 1)
+        print(
+            f"  tokenized {total:,} tokens ({pct:5.1f}%) in "
+            f"{now - started:.0f}s",
+            flush=True,
+        )
+
+    chunks = split_text(text)
+    encoded = encode_parallel(chunks, tokenizer, workers=workers)
+    n_tokens = write_tokens(token_path, encoded, progress=show)
+    elapsed = time.time() - started
+    with open(meta_path, "w", encoding="utf-8") as handle:
+        handle.write(expected_meta)
+
+    if n_tokens == 0:
+        raise SystemExit("ERROR: tokenizer produced no tokens for this corpus.")
+    mb = len(text) / 1e6
+    print(
+        f"TOKENIZED {n_tokens:,} tokens in {elapsed:.1f}s "
+        f"({mb / max(elapsed, 1e-9):.2f} MB/s, "
+        f"{n_tokens / max(elapsed, 1e-9):,.0f} tok/s)"
+    )
+    return TokenStore.open(token_path), n_tokens
+
+
+class TokenSlice:
+    """A memory-mapped view over part of a TokenStore (train or val).
+
+    Slicing a memmap would copy; this just records an offset and a length, so
+    splitting train/val costs 16 bytes of memory instead of two arrays.
+    """
+
+    def __init__(self, store, offset, length):
+        self._store = store
+        self._offset = offset
+        self.length = length
+
+    def batch(self, batch_size, block_size, generator):
+        return self._store.batch(
+            batch_size, block_size, generator, offset=self._offset,
+            limit=self.length,
+        )
 
 
 def get_lr(step, app_config, total_steps):
@@ -277,14 +387,9 @@ def main():
     torch.manual_seed(app_config.seed)
 
     print(f"STAGE 1: IMPORTING TRAINING DATA FROM {describe_source(args)}...")
-    text = load_corpus(
-        read_training_text(args),
-        model_config.block_size,
-        app_config.shuffle_repeats,
-        app_config.seed,
-        source=describe_source(args),
-    )
-    print(f"DATA CONFIGURED! TOTAL ANALYZED CHARS: {len(text):,}")
+    text = read_training_text(args)
+    n_chars = load_corpus(text, model_config.block_size, source=describe_source(args))
+    print(f"DATA CONFIGURED! TOTAL ANALYZED CHARS: {n_chars:,}")
 
     tokenizer = build_tokenizer(text, args.tokenizer, args.vocab_size)
     model_config = model_config.replace(vocab_size=tokenizer.vocab_size)
@@ -292,16 +397,29 @@ def main():
         f"TOKENIZER: {type(tokenizer).__name__} | vocab={tokenizer.vocab_size:,}"
     )
 
-    data = torch.tensor(tokenizer.encode(text), dtype=torch.long)
+    # -------------------------------------------------- tokenize to disk
+    # The raw text is released as soon as its chunks have been handed to the
+    # workers, so peak memory is a few chunks rather than the whole corpus.
+    token_path = args.token_cache or _default_token_path(args)
+    store, n_tokens = _build_token_store(
+        text, tokenizer, token_path, args, app_config
+    )
+    del text  # the token file is the corpus from here on
+
     # Hold out the tail of the corpus: a loss the model never trained on.
-    n_split = int((1.0 - app_config.val_fraction) * len(data))
-    train_data, val_data = data[:n_split], data[n_split:]
-    if len(val_data) <= model_config.block_size:
+    n_split = int((1.0 - app_config.val_fraction) * n_tokens)
+    if n_tokens - n_split <= model_config.block_size:
         raise SystemExit(
             f"\nCRITICAL ERROR: not enough data to hold out "
             f"{app_config.val_fraction:.0%} for validation.\nAdd more training "
             "text or lower --val-fraction."
         )
+    train_store = TokenSlice(store, 0, n_split)
+    val_store = TokenSlice(store, n_split, n_tokens - n_split)
+    print(
+        f"TOKENS: {n_tokens:,} total | train {n_split:,} | "
+        f"val {n_tokens - n_split:,}"
+    )
 
     model = ScratchLanguageModel(model_config).to(device)
     print(
@@ -314,12 +432,16 @@ def main():
         model.parameters(), lr=app_config.lr, weight_decay=app_config.weight_decay
     )
 
+    # A single generator keeps the sample order reproducible from --seed.
+    batch_generator = torch.Generator().manual_seed(app_config.seed)
+
     def get_batch(split):
-        source = train_data if split == "train" else val_data
-        max_start = max(len(source) - model_config.block_size, 1)
-        ix = torch.randint(max_start, (app_config.batch_size,))
-        x = torch.stack([source[i : i + model_config.block_size] for i in ix])
-        y = torch.stack([source[i + 1 : i + model_config.block_size + 1] for i in ix])
+        # Reads only the sampled windows out of the memmapped token file: a
+        # few hundred KB per batch, whatever the corpus size.
+        source = train_store if split == "train" else val_store
+        x, y = source.batch(
+            app_config.batch_size, model_config.block_size, batch_generator
+        )
         return x.to(device), y.to(device)
 
     @torch.no_grad()

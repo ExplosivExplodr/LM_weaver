@@ -19,8 +19,11 @@ prompt. Without it the trainer simply asks for a name and waits.
 ## 2. Add Training Data
 
 Open `train_data.txt` and paste your training text (dialogue examples, essays,
-book excerpts...). Separate entries with a blank line. Avoid excessively large
-datasets (e.g. 70 MB or more).
+book excerpts...). Separate entries with a blank line.
+
+Large corpora are fine now. The trainer tokenizes to a file on disk and reads
+random windows out of it, so RAM no longer grows with the size of your data
+(see "Large corpora" below).
 
 You can use your own txt file too with the new --data flag
 
@@ -94,6 +97,99 @@ characters.
 Each reply stops at the blank line that ends a turn, so the model answers once
 and waits for you instead of continuing to write the next `User:` turn. The
 reliable stop signal is the blank line, not the following word.
+
+## 5. Fine-tune into a chat model
+
+A base model trained the way above is an autocomplete: it continues text, and
+it will happily keep writing your side of the conversation. Chat behaviour is a
+separate, short stage on top:
+
+```bash
+# 1. base model: as much text as you can, no structure imposed on it
+python3 -m lm_weaver train --data wiki.txt --tokenizer bpe --preset base --out base.pth
+
+# 2. chat model: conversations, in the template
+python3 -m lm_weaver finetune base.pth --hf-dataset HuggingFaceTB/smoltalk --out chat.pth
+
+# 3. talk to it
+python3 -m lm_weaver chat chat.pth
+```
+
+Two stages rather than one run is deliberate. The base model should absorb as
+much text as possible ("maximum knowledge, no more than an advanced
+autocomplete"), while turn boundaries and "answer, then stop" are a thin layer
+that would be washed out if they were taught at the same time as millions of
+tokens of raw text.
+
+### What the template does
+
+Fine-tuning renders each conversation as:
+
+```
+<|conv_start|>
+<|system|>You are terse.
+<|user|>Hi
+<|assistant|>Hello! How can I help?
+<|conv_end|>
+```
+
+The markers are **single tokens**, not spelled-out text: `finetune` appends them
+to the vocabulary after the base ids (`423 -> 430` in the small example above),
+so every existing id keeps its meaning and the pretrained embedding rows stay
+valid. Only the new rows start random.
+
+The old `User:` / `Bot:` format is ambiguous: a user can type "Bot:", and the
+model cannot tell a real turn boundary from text. Angle-bracket markers cannot
+be produced from ordinary input, and generation stops on their ids directly.
+
+### Flags that matter
+
+| flag | meaning |
+|------|---------|
+| `--steps` | how long to train; 1500 covers a few thousand conversations |
+| `--lr` | default `3e-4`, deliberately lower than pretraining |
+| `--vocab-size N` | learn a *new* BPE vocabulary from the chat data |
+| `--keep-vocab` | reuse the base vocabulary exactly (default) |
+| `--system-prompt` | prepend one system message to every conversation |
+| `--reasoning` | train on reasoning traces (see below) |
+| `--val-fraction` | held-out tail, default `0.02` |
+
+`--vocab-size` is worth considering when the base model was trained on very
+different text: the merge list is rebuilt from the data the chat model actually
+sees. With no flag the base vocabulary is reused, which is what keeps the two
+stages' ids aligned.
+
+### Reasoning models
+
+Datasets that show their working — GSM8K-style `####` answers, `<<reasoning>>`
+or `Reasoning:` prefixes, or this package's own `<|think|>` blocks — can be
+trained with `--reasoning`. The trace is split out of the assistant's turn and
+rendered as a block that precedes the answer:
+
+```
+<|user|>What is 2+2?
+<|think|>2 plus 2 equals 4<|/think|>
+<|assistant|>4
+```
+
+At inference the model is then prompted *into* a think block, generates its
+working, closes it, and writes the answer. Chat output shows the two parts
+separately:
+
+```
+You: What is 2+2?
+  [thinking] 2 plus 2 equals 4
+Bot: 4
+```
+
+Prompting a reasoning model straight at the answer instead asks it to continue
+from a state it never saw in training; on a small checkpoint that produced
+scrambled text (`2` then `plus 5 is 8`) while the same model given the think
+marker reproduced its trace exactly. That is why the marker is part of the
+prompt, not a formatting detail.
+
+If `--reasoning` is given but no trace is found, fine-tuning says so and trains
+as ordinary chat rather than silently producing an empty template.
 
 ## Choosing the model size
 
@@ -171,10 +267,30 @@ The one caveat: a model that is still learning can emit the individual bytes
 of a multi-byte character, which shows up as a replacement character in chat.
 
 Training the vocabulary happens once, at the start of training. Work scales
-with the number of distinct words rather than corpus length, and words keep
-their leading space (`" the"`, not `"the"`) the way GPT-2 and Qwen do. Measured
-on an M4: 3 MB of text takes **182 s** for vocab=32768, and seconds for 2048.
-Very small corpora stop early -- a merge is only kept if the pair occurs twice.
+with the number of distinct words rather than corpus length. Measured on an M4:
+3 MB of text takes **~2 s** for vocab=3000 and **~24 s** for vocab=8000 on a
+36 MB corpus. Very small corpora stop early -- a merge is only kept if the pair
+occurs twice.
+
+**Vocabulary training is serial, and parallelising it does not help.** It was
+tried two ways, both measured, and both reverted or left off by default:
+
+| corpus | vocab | original | priority queue | 8 processes |
+|--------|-------|----------|----------------|-------------|
+| 3.0 MB | 3000 | 1.9 s | 2.6 s | 1.9–2.0 s |
+| 36 MB | 8000 | 23.5 s | — | 23.1 s |
+
+The merge loop is inherently sequential: merge N+1 depends on every chunk that
+merge N rewrote. Only the initial pair count can be split across cores, and it
+is a small share of the total. So the lever for slow vocabulary training is a
+smaller `--vocab-size` or less text, not more cores. `bpe_train.py` still
+offers the parallel count (it is correct and free when unused), and the merges
+are identical for any worker count -- both are covered by tests.
+
+Splitting text into chunks is done with a regex rather than a per-character
+loop, which is 5x faster on the split step. It is checked against the original
+loop on 200+ randomised whitespace cases, because the merge list is saved in
+every checkpoint and must not shift.
 
 Old checkpoints keep working. `save_checkpoint` writes format 3 with an
 explicit tokenizer type, and both formats 1 and 2 (character-only, with a
@@ -193,6 +309,55 @@ Run `PYTHONPATH=src python3 -m lm_weaver.test_model` to check the model still
 behaves (shapes, causality, checkpoint round-trip, turn-boundary stopping,
 Hugging Face conversion). It needs no extra libraries.
 
+## Large corpora
+
+Tokenizing used to happen in RAM and the corpus was copied several times on the
+way, so a big dataset ran out of memory before training began. That is fixed.
+The pipeline is now:
+
+1. read the text once,
+2. split it into ~1 MB chunks at newline boundaries,
+3. tokenize the chunks in parallel, one process per core,
+4. append the ids to an int32 file and memory-map it,
+5. draw each batch as a random window from that file.
+
+Nothing bigger than a few chunks is ever resident, so **memory no longer scales
+with corpus size**. Measured on an M4 (peak resident memory during tokenizing):
+
+| corpus | tokens | time | peak RSS |
+|-------:|-------:|-----:|---------:|
+| 7.5 MB | 1.14 M | 5.0 s | 305 MB |
+| 68 MB | 10.3 M | 31 s | 680 MB |
+
+The growth you see is the raw text itself (it is read as a string before
+chunking), not the tokens. Encoding runs at about 2.1 MB/s per core, so the
+wall-clock time scales with `size / cores`.
+
+```bash
+# tokenize on 8 processes
+python3 trainer.py --data big.txt --tokenizer bpe --tokenize-workers 8
+
+# keep the token file somewhere with room (it is 4 bytes per token)
+python3 trainer.py --data big.txt --token-cache /scratch/tokens.bin
+```
+
+The token file is cached in the system temp directory and reused when you run
+the same data and tokenizer again, which makes the second run start instantly.
+It is invalidated automatically when the corpus length or the vocabulary
+changes; `--reuse-tokens` forces reuse anyway (only if you are sure).
+
+Idle RAM that is not needed stays free for the OS page cache, so the file is
+read from memory after the first pass -- no per-step disk cost.
+
+### --shuffle-repeats is gone
+
+`--shuffle-repeats` used to concatenate N reshuffled copies of the whole corpus
+in memory before tokenizing. With the old default of 120, a 4 GB dataset became
+a **480 GB string** -- the actual cause of the OOM. Shuffling now happens at
+batch level, so repeating adds no memory at all. Use `--data-repeats N` to see
+each token N times per epoch; the old flag still works but is deprecated and
+maps onto the new one.
+
 ## Using an older model
 
 Checkpoints from before format 2 are no longer supported -- they stored no
@@ -209,12 +374,17 @@ train_data.txt        the dataset you place text in
 example.pth           a small model trained from train_data.txt
 src/lm_weaver/
   __init__.py         package exports
-  __main__.py         python3 -m lm_weaver train|chat
+  __main__.py         python3 -m lm_weaver train|finetune|chat
   model.py            network, ModelConfig, tokenizer, checkpoint format
-  trainer.py          trains a model and saves a .pth
+  trainer.py          trains a base model and saves a .pth
+  finetune.py         turns a base model into a chat/reasoning model
+  chat_format.py      the chat template and reasoning-trace splitting
   loader.py           loads a .pth so you can test or chat with it
   hf_data.py          converts Hugging Face datasets into training text
-  test_model.py       tests for the model and dataset conversion
+  bpe_train.py        parallel pair counting for BPE vocabulary training
+  token_store.py      memory-mapped token files (keeps RAM flat)
+  parallel_encode.py  splits and encodes a corpus across processes
+  test_model.py       tests for the model, template and dataset conversion
 ```
 
 `src/lm_weaver/model.py` is the single source of truth for the network, so a
@@ -246,12 +416,21 @@ so changing defaults in `trainer.py` never breaks an existing model.
 
 | key | meaning |
 |-----|---------|
-| `format` | checkpoint format version (2) |
+| `format` | checkpoint format version (3) |
 | `config` | architecture: vocab, block_size, n_embd, n_head, n_layer... |
-| `chars_mapping` | characters, so the model can encode/decode its own text |
+| `tokenizer` | tokenizer spec: `char`, `bpe`, or `chat` (base vocab + markers) |
+| `chars_mapping` | characters, kept for character models and older loaders |
 | `model_state_dict` | the trained weights |
 | `app_config` | sampling settings (temperature, top_k) saved by the trainer |
 | `final_train_loss`, `final_val_loss`, `best_val_loss` | training results |
+| `chat_format` | present on chat models: template version |
+| `reasoning` | present on chat models: whether `<|think|>` traces were trained |
+| `base_checkpoint` | the base model this chat model was fine-tuned from |
+
+A chat checkpoint's `tokenizer` is `{"type": "chat", "base_vocab": N,
+"reasoning": bool, "inner": {...}}`. `inner` is the base tokenizer, so the chat
+model still decodes ordinary text exactly as the base model did; ids `N..N+6`
+are the markers.
 
 These scripts train small models. While the model can learn basic grammar and
 sentence structure, it lacks reasoning abilities and cannot perform math.

@@ -45,6 +45,8 @@ def parse_args():
     parser.add_argument("--max-new-tokens", type=int)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"),
                         default="auto")
+    parser.add_argument("--system", default=None,
+                        help="system prompt (chat checkpoints only)")
     return parser.parse_args()
 
 
@@ -90,17 +92,38 @@ def reply(model, tokenizer, run_device, history, temperature, top_k, max_new):
     # Generate one bot turn for the given chat history
     prompt_ids = tokenizer.encode(history)
     idx = torch.tensor([prompt_ids], dtype=torch.long, device=run_device)
+    # A chat checkpoint knows exactly which ids end a turn; stop on those.
+    stop_ids = tokenizer.stop_ids() if hasattr(tokenizer, "stop_ids") else None
     out = model.generate(
         idx,
         max_new_tokens=max_new,
         temperature=temperature,
         top_k=top_k,
-        stop_on=STOP_ON,
+        stop_on=None if stop_ids else STOP_ON,
         tokenizer=tokenizer,
+        stop_ids=stop_ids,
     )
     generated = tokenizer.decode(out[0, len(prompt_ids) :].tolist())
-    # Cut at the turn boundary. STOP_ON is the blank line that separates turns;
-    # a stray "\n\nUser:" is also cut so either shape ends the reply.
+
+    if stop_ids:
+        # Chat template. Generation already stopped on the marker, so no
+        # guessing is needed here -- and nothing may be cut from the reply
+        # itself, since a real answer can legitimately contain a blank line or
+        # the word "User:".
+        #
+        # A reasoning model's reply is "trace<|/think|>\n<|assistant|>answer",
+        # so its markers must survive to `split_trace`; only the document and
+        # turn markers are removed here.
+        from .chat_format import CONVERSATION_END, USER_MARKER
+
+        for marker in (CONVERSATION_END, USER_MARKER):
+            cut = generated.find(marker)
+            if cut != -1:
+                generated = generated[:cut]
+        return generated.strip()
+
+    # Legacy "User:/Bot:" format: cut at the blank line that separates turns,
+    # plus a stray "\n\nUser:" so either shape ends the reply.
     for marker in (TURN_BREAK, STOP_ON, "User:"):
         stop = generated.find(marker)
         if stop != -1:
@@ -108,16 +131,52 @@ def reply(model, tokenizer, run_device, history, temperature, top_k, max_new):
     return generated.strip("\n")
 
 
-def chat(model, tokenizer, run_device, temperature, top_k, max_new):
+def chat_markers():
+    """Every marker that must never appear in a displayed reply."""
+    from .chat_format import SPECIAL_TOKENS
+
+    return SPECIAL_TOKENS
+
+
+def split_trace(text, tokenizer):
+    """Split a reasoning model's output into (trace, answer).
+
+    A reasoning reply looks like "working<|/think|>\\n<|assistant|>answer", so
+    both markers are cut on. Returns ``(trace, answer)``; a reply with no trace
+    returns ``("", text)`` so ordinary chat output passes through unchanged.
+    """
+    from .chat_format import ASSISTANT_MARKER, THINK_END
+
+    trace = ""
+    if THINK_END in text:
+        trace, text = text.split(THINK_END, 1)
+        trace = trace.strip()
+    if ASSISTANT_MARKER in text:
+        text = text.split(ASSISTANT_MARKER, 1)[1]
+    return trace, text.strip()
+
+
+def chat(model, tokenizer, run_device, temperature, top_k, max_new,
+         system_prompt=None):
     size = sum(p.numel() for p in model.parameters())
+    is_chat = hasattr(tokenizer, "stop_ids")
+    think = bool(getattr(tokenizer, "reasoning", False))
     print(f"Chat Engine Active on Hardware: [{run_device.upper()}]")
     print(
         f"Model ready: {size:,} parameters, vocab={tokenizer.vocab_size}, "
         f"block_size={model.config.block_size}, "
-        f"temp={temperature}, top_k={top_k or 'off'}"
+        f"temp={temperature}, top_k={top_k or 'off'}, "
+        f"template={'chat' if is_chat else 'plain'}"
+        + (", reasoning" if think else "")
     )
     print("Type 'exit' or press Ctrl+D to end the session.\n")
 
+    # Chat checkpoints get a real turn list, so the template can place the
+    # markers exactly as during fine-tuning. A plain checkpoint keeps the old
+    # "User: ... Bot:" string it was trained on.
+    turns = []
+    if system_prompt:
+        turns.append(("system", system_prompt))
     history = ""
     while True:
         try:
@@ -135,15 +194,42 @@ def chat(model, tokenizer, run_device, temperature, top_k, max_new):
         if unknown:
             print(f"(ignoring characters that the model was never trained on: {''.join(unknown)!r})")
 
-        history += f"User: {user_input}\nBot:"
-        print("Bot: ", end="", flush=True)
+        if is_chat:
+            from .chat_format import render_prompt
+
+            think = bool(getattr(tokenizer, "reasoning", False))
+            turns.append(("user", user_input))
+            # Keep the context bounded: only the tail fits in block_size.
+            while len(turns) > 1 and len(
+                render_prompt(turns, think=think)
+            ) > 2 * model.config.block_size:
+                # Drop the oldest exchange, never the system prompt.
+                drop = 1 if turns[0][0] == "system" else 0
+                del turns[drop:drop + 2]
+            prompt = render_prompt(turns, think=think)
+        else:
+            history += f"User: {user_input}\nBot:"
+            prompt = history
+
         response = reply(
-            model, tokenizer, run_device, history, temperature, top_k, max_new
+            model, tokenizer, run_device, prompt, temperature, top_k, max_new
         )
+        if think:
+            trace, response = split_trace(response, tokenizer)
+            if trace:
+                print(f"  [thinking] {trace}")
+            print("Bot: ", end="")
+        else:
+            print("Bot: ", end="")
         print(response or "(no reply)")
-        # Only the tail fits in the model's context window anyway.
-        history += response + "\n\n"
-        history = history[-(2 * model.config.block_size) :]
+        if is_chat:
+            # Store the answer only: the trace is regenerated per turn, and
+            # keeping it would double the context cost for no benefit.
+            turns.append(("assistant", response))
+        else:
+            # Only the tail fits in the model's context window anyway.
+            history += response + "\n\n"
+            history = history[-(2 * model.config.block_size) :]
 
 
 def main():
@@ -163,14 +249,27 @@ def main():
     )
 
     if args.prompt is not None:
+        prompt = args.prompt
+        # A chat checkpoint must see its template, not a bare string.
+        if hasattr(tokenizer, "stop_ids"):
+            from .chat_format import render_prompt
+
+            turns = []
+            if args.system:
+                turns.append(("system", args.system))
+            turns.append(("user", prompt))
+            prompt = render_prompt(
+                turns, think=bool(getattr(tokenizer, "reasoning", False))
+            )
         out = reply(
-            model, tokenizer, run_device, args.prompt,
+            model, tokenizer, run_device, prompt,
             temperature, top_k, max_new,
         )
         print(out)
         return
 
-    chat(model, tokenizer, run_device, temperature, top_k, max_new)
+    chat(model, tokenizer, run_device, temperature, top_k, max_new,
+         system_prompt=args.system)
 
 
 if __name__ == "__main__":

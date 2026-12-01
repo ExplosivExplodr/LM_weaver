@@ -91,7 +91,12 @@ def _format_turns(turns):
 
 
 def example_to_text(example):
-    """Convert one dataset row to training text, or None if it has no dialogue."""
+    """Convert one dataset row to training text, or None if it has no dialogue.
+
+    This is the base-model format (``User:`` / ``Bot:``), unchanged from before
+    the chat template existed: existing base corpora and checkpoints keep
+    meaning exactly what they did.
+    """
     column = None
     for name in MESSAGE_COLUMNS:
         if name in example and isinstance(example[name], list):
@@ -111,6 +116,62 @@ def example_to_text(example):
     if len(turns) < 2:
         return None
     return _format_turns(turns)
+
+
+def example_to_turns(example):
+    """Convert one dataset row to [(role, text), ...], or None.
+
+    Unlike `example_to_text` this keeps structured roles ("user" /
+    "assistant" / "system") and original whitespace, which is what the chat
+    template needs. `example_to_text` stays for the base-model path, where a
+    flat transcript is exactly right.
+    """
+    column = None
+    for name in MESSAGE_COLUMNS:
+        if name in example and isinstance(example[name], list):
+            column = name
+            break
+    if column is not None:
+        turns = _structured_messages(example[column])
+    else:
+        prompt_col = _find_column(example, PROMPT_COLUMNS)
+        response_col = _find_column(example, RESPONSE_COLUMNS)
+        if prompt_col is None or response_col is None:
+            return None
+        turns = [
+            ("user", str(example[prompt_col]).strip()),
+            ("assistant", str(example[response_col]).strip()),
+        ]
+    if sum(1 for role, _ in turns if role == "assistant") < 1:
+        return None
+    return turns
+
+
+def _structured_messages(raw):
+    """Like _normalise_messages, but keeping the three chat roles."""
+    turns = []
+    for message in raw:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role") or message.get("from") or message.get("sender")
+        content = message.get("content")
+        if content is None:
+            content = message.get("value") or message.get("text")
+        if role is None or content is None:
+            continue
+        key = str(role).strip().lower()
+        text = str(content).strip()
+        if not text:
+            continue
+        if key in USER_ROLES:
+            turns.append(("user", text))
+        elif key in BOT_ROLES:
+            turns.append(("assistant", text))
+        elif key in ("system", "developer", "instruction"):
+            # A system prompt is kept: the chat template has a slot for it.
+            turns.append(("system", text))
+        # Anything else is dropped rather than mislabelled.
+    return turns
 
 
 def _dataset_hint(name, error):

@@ -9,11 +9,14 @@
 # which is saved inside every checkpoint. Change the numbers to scale the
 # model up or down; nothing else in the code needs to change.
 import math
+import re
 from dataclasses import asdict, dataclass, fields, replace
 
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
+
+from .bpe_train import count_pairs_parallel
 
 
 @dataclass(frozen=True)
@@ -414,7 +417,7 @@ class ScratchLanguageModel(nn.Module):
 
     @torch.no_grad()
     def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None,
-                 stop_on=None, tokenizer=None):
+                 stop_on=None, tokenizer=None, stop_ids=None):
         """Autoregressively extend idx (B, T) to (B, T + max_new_tokens).
 
         temperature: 0 means greedy; <1 is more conservative; >1 is wilder.
@@ -424,7 +427,13 @@ class ScratchLanguageModel(nn.Module):
             This is what keeps a chat model from narrating the next turn: the
             blank line that ends a reply is a reliable stop signal, whereas
             waiting for a following "User:" is not.
+        stop_ids: optional collection of token ids that end the reply. A chat
+            checkpoint uses this instead of `stop_on`, because its turn markers
+            are single ids: checking them costs one set lookup per token, while
+            re-decoding the whole reply every step costs more the longer the
+            reply gets.
         """
+        stop_set = set(stop_ids) if stop_ids else None
         generated = []
         for _ in range(max_new_tokens):
             # Crop to the last block_size tokens: all the model can see.
@@ -442,9 +451,12 @@ class ScratchLanguageModel(nn.Module):
                     logits[logits < values[:, [-1]]] = float("-inf")
                 probs = F.softmax(logits, dim=-1)
                 next_token = torch.multinomial(probs, num_samples=1)
+            token = int(next_token[0, 0])
+            if stop_set is not None and token in stop_set:
+                break
             idx = torch.cat((idx, next_token), dim=1)
             if stop_on and tokenizer is not None:
-                generated.append(int(next_token[0, 0]))
+                generated.append(token)
                 if len(generated) >= len(stop_on) and stop_on in tokenizer.decode(
                     generated
                 ):
@@ -459,6 +471,40 @@ class ScratchLanguageModel(nn.Module):
 # ----------------------------------------------------------------------------
 # Tokenizer: subword BPE. Kept with the model so the checkpoint carries
 # everything needed to encode/decode its own text.
+# Chunking rule, verified against the original character loop:
+#   * a word keeps the single whitespace character that precedes it (" a" is
+#     one chunk);
+#   * any further whitespace in that run stands alone ('a  b' -> 'a' | ' ' | ' b');
+#   * a trailing run has no word to lead, so each of its characters stands
+#     alone ('a  ' -> 'a' | ' ' | ' ').
+# Built from whitespace/non-whitespace runs, which avoids the per-character
+# Python loop that used to dominate vocab training.
+_RUN = re.compile(r"\s+|\S+")
+
+
+def _word_chunks(text):
+    """Split `text` into BPE training chunks. See the rule above."""
+    pieces = []
+    pending_lead = None  # the whitespace char that will lead the next word
+    for match in _RUN.finditer(text):
+        run = match.group()
+        if not run[0].isspace():
+            if pending_lead is not None:
+                pieces.append(pending_lead + run)
+                pending_lead = None
+            else:
+                pieces.append(run)
+        elif match.end() == len(text):
+            pieces.extend(run)              # trailing: every char stands alone
+        else:
+            pieces.extend(run[:-1])         # extras stand alone
+            pending_lead = run[-1]          # the last one leads the next word
+    if pending_lead is not None:
+        pieces.append(pending_lead)
+    return pieces
+
+
+
 # ----------------------------------------------------------------------------
 class BPETokenizer:
     """Byte-level BPE with byte-pair fallback safety.
@@ -505,63 +551,56 @@ class BPETokenizer:
     def _to_chunks(text, pre_split):
         """Text -> list of independent id sequences.
 
-        With pre_split on, chunks are whitespace-delimited words, each keeping
-        its leading whitespace attached (" the" rather than "the"). That is
-        what GPT-2 and Qwen do, and it matters a lot: a leading-space form is
-        the single most common token in English text, so dropping it costs
-        roughly one extra token per word.
+        With pre_split on, chunks are whitespace-delimited words with their
+        *trailing* whitespace attached ("a " rather than " a"), and each extra
+        whitespace character in a run becomes its own chunk. That is the
+        behaviour of the original character loop, verified against it directly:
+        ``'a  b'`` is ``[[97], [32], [32, 98]]`` and ``'  '`` is
+        ``[[32], [32]]``. Keeping it byte-identical matters because the learned
+        merges are saved in the checkpoint and must not shift.
+
+        The regex does the same job 5x faster than a per-character Python loop
+        (0.05s vs 0.27s on 3 MB). The test suite checks the two against each
+        other on adversarial whitespace, including unicode separators.
         """
         if pre_split:
-            chunks, current = [], ""
-            for char in text:
-                if char.isspace():
-                    if current:
-                        chunks.append(current)
-                    current = char          # starts the next word
-                else:
-                    current += char
-            if current:
-                chunks.append(current)
-            return [list(chunk.encode("utf-8")) for chunk in chunks if chunk]
+            return [list(piece.encode("utf-8")) for piece in _word_chunks(text)]
         return [list(text.encode("utf-8")) if text else []]
 
     @classmethod
     def from_text(cls, text, vocab_size=32768, min_frequency=2, verbose=False,
-                  pre_split=True):
+                  pre_split=True, workers=1):
         """Learn merges from `text` until the vocabulary reaches vocab_size.
 
         Cost: work scales with the number of distinct chunk *types*, not raw
-        corpus length, because identical words share one entry. Measured on
-        this M4: 3 MB of real text with vocab_size=32768 takes about 6
-        minutes, which is a one-off cost at the start of training. Lower
-        vocab_size is dramatically cheaper (2048 takes seconds).
+        corpus length, because identical words share one entry.
+
+        `workers` splits the initial pair count across processes; the merge
+        loop itself is serial. Results are identical for any worker count.
         """
         if vocab_size <= 256:
             raise ValueError("vocab_size must be > 256 (the raw byte range)")
 
-        # Collapse to distinct chunks with weights. Identical words are
-        # merged identically, so this is a pure speed-up.
-        weighted = {}
-        for chunk in cls._to_chunks(text, pre_split):
-            if chunk:
-                key = tuple(chunk)
-                weighted[key] = weighted.get(key, 0) + 1
+        weighted = cls._count_chunk_types(text, pre_split)
         chunks = list(weighted)
         weights = [weighted[c] for c in chunks]
 
         merges, vocab = [], [list([b]) for b in range(256)]
-        pair_counts = {}
+        pair_counts = count_pairs_parallel(chunks, weights, workers)
         pair_to_chunks = {}  # pair -> set of chunk indices containing it
-        for i, (chunk, weight) in enumerate(zip(chunks, weights)):
+        for i, chunk in enumerate(chunks):
             for pair in zip(chunk, chunk[1:]):
-                pair_counts[pair] = pair_counts.get(pair, 0) + weight
                 pair_to_chunks.setdefault(pair, set()).add(i)
 
+        # Selecting the best pair with max() looks like the obvious hot spot,
+        # and profiling shows it dominating -- but it is a C-level scan of a
+        # dict holding at most ~10k pairs, which is cheaper than the Python
+        # bookkeeping a heap needs (a priority queue took 2.6s where this takes
+        # 2.1s on a 3 MB corpus). Correctness also depends on this exact
+        # tie-break: highest count, then the largest pair tuple.
         while len(vocab) < vocab_size:
             if not pair_counts:
                 break
-            # Most frequent pair wins; ties broken by pair value so training
-            # is reproducible across runs.
             pair = max(pair_counts, key=lambda p: (pair_counts[p], p))
             if pair_counts[pair] < min_frequency:
                 break
@@ -595,6 +634,21 @@ class BPETokenizer:
             if verbose and len(vocab) % 2048 == 0:
                 print(f"  BPE {len(vocab):,}/{vocab_size:,} vocab", flush=True)
         return cls(merges=merges, vocab=vocab, pre_split=pre_split)
+
+    @staticmethod
+    def _count_chunk_types(text, pre_split):
+        """Map each distinct chunk (as a tuple of byte ids) to its frequency.
+
+        Identical words merge identically, so counting them once is a pure
+        speed-up -- and it is what makes this tractable at all: the merge loop
+        iterates over distinct types, never over the corpus.
+        """
+        weighted = {}
+        for chunk in BPETokenizer._to_chunks(text, pre_split):
+            if chunk:
+                key = tuple(chunk)
+                weighted[key] = weighted.get(key, 0) + 1
+        return weighted
 
     @staticmethod
     def _merge_and_count(ids, pair, new_id):
@@ -639,6 +693,17 @@ class BPETokenizer:
         return merged
 
     # ------------------------------------------------------------ coding
+    def encode_into(self, text, out):
+        """Append the ids of `text` to the list `out`, avoiding a temp list.
+
+        Same result as `out.extend(self.encode(text))`, but the per-chunk list
+        is never built or returned, which is what makes encoding a multi-GB
+        corpus bearable: one `out` list instead of one list per chunk.
+        """
+        for chunk in self._to_chunks(text, self.pre_split):
+            out.extend(self._encode_chunk(chunk))
+        return out
+
     def encode(self, text):
         """Text -> ids, applying learned merges cheapest-rank-first.
 
@@ -647,8 +712,7 @@ class BPETokenizer:
         per merge rather than recomputing a priority queue.
         """
         out = []
-        for chunk in self._to_chunks(text, self.pre_split):
-            out.extend(self._encode_chunk(chunk))
+        self.encode_into(text, out)
         return out
 
     def _encode_chunk(self, data):
@@ -741,6 +805,12 @@ def tokenizer_from_checkpoint(checkpoint):
             return BPETokenizer.from_dict(saved)
         if kind == "char":
             return CharTokenizer(saved["chars"])
+        if kind == "chat":
+            # Imported here: finetune imports this module, so a top-level
+            # import would be circular.
+            from .finetune import ChatTokenWrapper
+
+            return ChatTokenWrapper.from_dict(saved)
         raise SystemExit(f"ERROR: unknown tokenizer type {kind!r} in checkpoint")
     # Legacy checkpoints: character vocabulary only.
     if "chars_mapping" in checkpoint:
@@ -760,7 +830,10 @@ class AppConfig:
     batch_size: int = 32
     weight_decay: float = 0.01
     # data
-    shuffle_repeats: int = 120  # duplicate corpus this many times, reshuffled
+    # Each token is seen `data_repeats` times per epoch. Shuffling happens at
+    # read time, so repeating costs no memory -- unlike the old behaviour of
+    # concatenating `shuffle_repeats` reshuffled copies of the whole corpus.
+    data_repeats: int = 1
     val_fraction: float = 0.1
     seed: int = 1337
     # generation
@@ -788,7 +861,9 @@ def save_checkpoint(path, model, tokenizer, app_config, extra=None):
         "model_state_dict": model.state_dict(),
         "app_config": app_config.to_dict(),
     }
-    if isinstance(tokenizer, BPETokenizer):
+    # ChatTokenWrapper and BPETokenizer each know how to serialise themselves;
+    # CharTokenizer predates that, so it keeps its own shape.
+    if hasattr(tokenizer, "to_dict"):
         checkpoint["tokenizer"] = tokenizer.to_dict()
     else:
         checkpoint["tokenizer"] = {"type": "char", "chars": tokenizer.chars}
