@@ -77,6 +77,32 @@ def parse_args():
                     help="treat --hf-dataset as plain documents, not dialogue")
     hf.add_argument("--min-chars", type=int, default=0,
                     help="skip documents shorter than this many characters")
+
+    tokd = parser.add_argument_group(
+        "pre-tokenized datasets (skips tokenization entirely)"
+    )
+    tokd.add_argument("--tokenized-dataset", default=None,
+                      help="dataset of token ids, e.g. anisoleai/fineweb-tokenized. "
+                           "The ids are read straight from parquet, so no encoding "
+                           "happens: tokenizing costs zero CPU. The corpus brings "
+                           "its own vocabulary, so --tokenizer/--vocab-size are "
+                           "ignored (and --vocab-size errors if it disagrees).")
+    tokd.add_argument("--tokenized-column", default="token_ids",
+                      help="column holding the token ids (default: token_ids)")
+    tokd.add_argument("--tokenized-max-tokens", type=int, default=None,
+                      help="stop after this many tokens, e.g. 2000000000 for 2B. "
+                           "THIS IS THE ONLY THING BOUNDING THE DOWNLOAD: the "
+                           "full corpus is multiple TB, and shards are streamed "
+                           "in order until the limit is reached.")
+    tokd.add_argument("--tokenized-max-shards", type=int, default=None,
+                      help="stop after this many parquet shards (each ~2B tokens)")
+    tokd.add_argument("--tokenized-tokenizer", default=None,
+                      help="hub repo holding tokenizer.json, if it is not the "
+                           "same repo as the data (default: --tokenized-dataset)")
+    tokd.add_argument("--tokenized-eos", type=int, default=None,
+                      help="EOS id; the held-out val split starts after one of "
+                           "these rather than mid-document (default: from the "
+                           "tokenizer's special tokens)")
     parser.add_argument("--out", default="my_lm.pth", help="checkpoint to write")
     parser.add_argument("--steps", type=int, default=5000)
     parser.add_argument("--preset", choices=sorted(PRESETS), default="base")
@@ -108,8 +134,10 @@ def parse_args():
                      help="'bpe' learns a subword vocabulary (default: char); "
                           "'tiktoken' is the same vocabulary encoded by tiktoken, "
                           "~17x faster on large corpora (needs pip install tiktoken)")
-    tok.add_argument("--vocab-size", type=int, default=32768,
-                     help="BPE vocabulary size (default 32768, Qwen-scale)")
+    tok.add_argument("--vocab-size", type=int, default=None,
+                     help="BPE vocabulary size (default 32768, Qwen-scale). "
+                          "Must be left unset with --tokenized-dataset, which "
+                          "takes its vocabulary from the corpus.")
     tok.add_argument("--vocab-chars", type=int, default=50_000_000,
                      help="characters sampled from the corpus to LEARN the "
                           "vocabulary (default 50M). The full corpus is always "
@@ -133,9 +161,13 @@ def parse_args():
                        help="how many times each token is seen per epoch "
                             "(replaces --shuffle-repeats; no extra memory)")
     train.add_argument("--tokenize-workers", type=int,
-                       help="processes used to tokenize (default: min(cores, 8); "
-                            "throughput plateaus past ~4, so more usually does "
-                            "not help)")
+                       help="processes used to tokenize (default: min(cores, 8)). "
+                            "Total parallelism = workers x --tokenize-threads")
+    train.add_argument("--tokenize-threads", type=int, default=None,
+                       help="threads per tokenize worker for tiktoken's internal "
+                            "batching (default: cores / workers). tiktoken caps "
+                            "itself at 8 threads per call, which is usually "
+                            "past the point of diminishing returns")
     train.add_argument("--token-cache", default=None,
                        help="reuse/keep the token file at this path")
     train.add_argument("--reuse-tokens", action="store_true",
@@ -288,6 +320,14 @@ def _import_datasets():
 
 
 def describe_source(args):
+    if args.tokenized_dataset:
+        where = f"{args.tokenized_dataset} (tokenized, {args.tokenized_column})"
+        budget = args.tokenized_max_tokens
+        if budget:
+            where += f" max_tokens={budget:,}"
+        if args.tokenized_max_shards:
+            where += f" max_shards={args.tokenized_max_shards}"
+        return where
     if args.hf_dataset:
         where = args.hf_dataset
         if args.hf_config:
@@ -389,7 +429,7 @@ def _default_token_path(args):
     import hashlib
     import tempfile
 
-    key = f"{describe_source(args)}|{args.tokenizer}|{args.vocab_size}"
+    key = f"{describe_source(args)}|{args.tokenizer}|{vocab_size(args)}"
     digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
     cache_dir = os.path.join(tempfile.gettempdir(), "lm_weaver_tokens")
     os.makedirs(cache_dir, exist_ok=True)
@@ -469,7 +509,10 @@ def _build_token_store(text, tokenizer, token_path, args, app_config,
         chunks = counted(iter_document_chunks(documents))
     else:
         chunks = split_text(text)
-    encoded = encode_parallel(chunks, tokenizer, workers=workers)
+    encoded = encode_parallel(
+        chunks, tokenizer, workers=workers,
+        threads_per_worker=getattr(args, "tokenize_threads", None),
+    )
     n_tokens = write_tokens(token_path, encoded, progress=show)
     elapsed = time.time() - started
     with open(meta_path, "w", encoding="utf-8") as handle:
@@ -483,6 +526,87 @@ def _build_token_store(text, tokenizer, token_path, args, app_config,
         f"TOKENIZED {n_tokens:,} tokens in {elapsed:.1f}s "
         f"({mb / max(elapsed, 1e-9):.2f} MB/s, "
         f"{n_tokens / max(elapsed, 1e-9):,.0f} tok/s)"
+    )
+    return TokenStore.open(token_path), n_tokens
+
+
+def _build_token_store_from_tokens(args, token_path):
+    """Write a TokenStore from an already-tokenized dataset. No encoding.
+
+    The counterpart of `_build_token_store` for --tokenized-dataset. There is
+    no tokenizer in the loop at all: ids come out of parquet, are widened to
+    int32 and appended to the same `.bin` the rest of the trainer reads, so
+    everything downstream (TokenStore, TokenSlice, --reuse-tokens) is
+    unchanged.
+
+    A cache key includes the dataset, the token budget and the column, because
+    reusing a 2B-token cache after asking for 8B tokens would silently train
+    on a fifth of the data.
+    """
+    from .hf_data import iter_token_arrays
+    from .token_store import TokenStore, write_token_arrays
+
+    meta_path = token_path + ".meta"
+    expected_meta = (
+        f"tokenized:{args.tokenized_dataset}:{args.tokenized_column}:"
+        f"{args.tokenized_max_tokens}:{args.tokenized_max_shards}"
+    )
+
+    if os.path.exists(token_path) and os.path.getsize(token_path) > 0:
+        cached = None
+        if os.path.exists(meta_path):
+            with open(meta_path, "r", encoding="utf-8") as handle:
+                cached = handle.read().strip()
+        if args.reuse_tokens or cached == expected_meta:
+            store = TokenStore.open(token_path)
+            print(
+                f"REUSING TOKEN CACHE: {token_path} "
+                f"({store.length:,} tokens). Delete it to re-read the dataset."
+            )
+            return store, store.length
+        print(
+            "TOKEN CACHE IS STALE (dataset, token budget or column changed), "
+            "rebuilding..."
+        )
+
+    started = time.time()
+    state = {"last": 0.0}
+
+    def show(total):
+        now = time.time()
+        if now - state["last"] < 5.0:
+            return
+        state["last"] = now
+        elapsed = max(now - started, 1e-9)
+        print(
+            f"  copied {total:,} tokens ({total / elapsed / 1e6:.1f}M tok/s) "
+            f"in {elapsed:.0f}s",
+            flush=True,
+        )
+
+    blocks = iter_token_arrays(
+        args.tokenized_dataset,
+        config=args.hf_config,
+        split=args.hf_split,
+        max_tokens=args.tokenized_max_tokens,
+        max_shards=args.tokenized_max_shards,
+        column=args.tokenized_column,
+    )
+    n_tokens = write_token_arrays(token_path, blocks, progress=show)
+    elapsed = time.time() - started
+    with open(meta_path, "w", encoding="utf-8") as handle:
+        handle.write(expected_meta)
+
+    if n_tokens == 0:
+        raise SystemExit(
+            "ERROR: the tokenized dataset produced no tokens. Check "
+            "--tokenized-column and --hf-split."
+        )
+    size_mb = os.path.getsize(token_path) / 1e6
+    print(
+        f"WROTE {n_tokens:,} tokens to {token_path} ({size_mb:.0f} MB) in "
+        f"{elapsed:.1f}s ({n_tokens / max(elapsed, 1e-9) / 1e6:.1f}M tok/s, "
+        "no encoding)"
     )
     return TokenStore.open(token_path), n_tokens
 
@@ -518,6 +642,19 @@ def get_lr(step, app_config, total_steps):
     return app_config.min_lr + cosine.item() * (app_config.lr - app_config.min_lr)
 
 
+DEFAULT_VOCAB_SIZE = 32768
+
+
+def vocab_size(args):
+    """The BPE vocabulary size to learn, resolving the flag's None default.
+
+    None means "not specified", which matters for --tokenized-dataset: there
+    the vocabulary comes from the corpus, and only an explicit --vocab-size is
+    treated as a request that can disagree with it.
+    """
+    return DEFAULT_VOCAB_SIZE if args.vocab_size is None else args.vocab_size
+
+
 def build_tokenizer(text, kind="char", vocab_size=2048):
     """Build the tokenizer named by --tokenizer.
 
@@ -549,6 +686,13 @@ def build_tokenizer(text, kind="char", vocab_size=2048):
 def main():
     args = parse_args()
 
+    if args.tokenized_dataset and args.hf_dataset:
+        raise SystemExit(
+            "ERROR: use either --tokenized-dataset or --hf-dataset, not both.\n"
+            "--tokenized-dataset reads token ids from parquet and skips "
+            "tokenizing; --hf-dataset reads text and tokenizes it."
+        )
+
     if args.list_presets:
         from .model import count_parameters
 
@@ -564,6 +708,76 @@ def main():
     model_config, app_config = build_configs(args)
     torch.manual_seed(app_config.seed)
 
+    if args.tokenized_dataset:
+        store, n_tokens, model_config, tokenizer = _run_tokenized_dataset(
+            args, model_config
+        )
+    else:
+        store, n_tokens, model_config, tokenizer = _run_text_corpus(
+            args, model_config, app_config
+        )
+    _train(args, model_config, app_config, store, n_tokens, tokenizer)
+
+
+def _run_tokenized_dataset(args, model_config):
+    """Open a pre-tokenized corpus and adopt the vocabulary that produced it.
+
+    Returns (store, n_tokens, model_config, tokenizer) like `_run_text_corpus`,
+    but with no tokenization step: the ids are already on disk, so this is a
+    copy-and-widen, bounded by network and disk rather than CPU.
+    """
+    from .hf_data import HubTokenizer, load_tokenizer_from_dataset
+
+    print(f"STAGE 1: READING PRE-TOKENIZED DATA FROM {describe_source(args)}...")
+    repo = args.tokenized_tokenizer or args.tokenized_dataset
+    raw_tokenizer = load_tokenizer_from_dataset(repo)
+    tokenizer = HubTokenizer(raw_tokenizer, repo, eos_id=args.tokenized_eos)
+
+    # The corpus fixes the vocabulary size. Allowing --vocab-size to change the
+    # embedding would build a table the ids cannot address, so a mismatch is an
+    # error rather than a silent override: an explicit --vocab-size means the
+    # caller expected a tokenizer this is not.
+    if (args.vocab_size is not None
+            and args.vocab_size != tokenizer.vocab_size):
+        raise SystemExit(
+            f"ERROR: --vocab-size {args.vocab_size:,} does not match the "
+            f"tokenizer behind {repo!r}, which has {tokenizer.vocab_size:,} "
+            "tokens.\n"
+            "A pre-tokenized corpus is only meaningful with the vocabulary "
+            "that produced it -- the ids are indices into that BPE. Drop "
+            "--vocab-size to accept the dataset's vocabulary, or point "
+            "--tokenized-dataset at a corpus tokenized with your tokenizer."
+        )
+
+    model_config = model_config.replace(vocab_size=tokenizer.vocab_size)
+    print(
+        f"TOKENIZER: {type(tokenizer).__name__} from {repo} | "
+        f"vocab={tokenizer.vocab_size:,} | eos={tokenizer.eos_id}"
+    )
+    if args.tokenizer != "char":
+        print(
+            f"NOTE: --tokenizer {args.tokenizer} is ignored; the ids come "
+            "from the dataset's own vocabulary."
+        )
+
+    token_path = args.token_cache or _default_token_path(args)
+    store, n_tokens = _build_token_store_from_tokens(args, token_path)
+
+    budget = args.tokenized_max_tokens
+    if budget is not None and n_tokens < budget:
+        print(
+            f"NOTE: asked for {budget:,} tokens but the dataset yielded "
+            f"{n_tokens:,} (it ran out before the limit)."
+        )
+    return store, n_tokens, model_config, tokenizer
+
+
+def _run_text_corpus(args, model_config, app_config):
+    """Read text, learn a vocabulary from it, tokenize to disk, open the store.
+
+    The original path, unchanged: works for a local file, a dialogue dataset or
+    a streaming pretraining corpus.
+    """
     print(f"STAGE 1: IMPORTING TRAINING DATA FROM {describe_source(args)}...")
     # Stream a large dataset instead of materialising it. `text` stays None on
     # that path, and the vocabulary is learned from a bounded sample.
@@ -587,7 +801,9 @@ def main():
         vocab_text = text
         print(f"DATA CONFIGURED! TOTAL ANALYZED CHARS: {n_chars:,}")
 
-    tokenizer = build_tokenizer(vocab_text, args.tokenizer, args.vocab_size)
+    tokenizer = build_tokenizer(
+        vocab_text, args.tokenizer, vocab_size(args)
+    )
     model_config = model_config.replace(vocab_size=tokenizer.vocab_size)
     print(
         f"TOKENIZER: {type(tokenizer).__name__} | vocab={tokenizer.vocab_size:,}"
@@ -610,7 +826,20 @@ def main():
             text, tokenizer, token_path, args, app_config
         )
         del text  # the token file is the corpus from here on
+    return store, n_tokens, model_config, tokenizer
 
+
+def _train(args, model_config, app_config, store, n_tokens, tokenizer):
+    """Build the model and run the training loop.
+
+    Split out of `main()` so the two data paths (`_run_text_corpus` and
+    `_run_tokenized_dataset`) both hand the same things -- a token store, its
+    length, the final `ModelConfig` and the matching tokenizer -- to identical
+    training code. Nothing below is aware of where the tokens came from.
+
+    `tokenizer` is kept for the checkpoint: without it a saved model cannot
+    decode what it predicts, and a corpus-specific vocabulary would be lost.
+    """
     # Hold out the tail of the corpus: a loss the model never trained on.
     n_split = int((1.0 - app_config.val_fraction) * n_tokens)
     if n_tokens - n_split <= model_config.block_size:

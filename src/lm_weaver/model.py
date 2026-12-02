@@ -860,6 +860,33 @@ class TiktokenBPETokenizer:
         out.extend(self._encoding.encode(text, allowed_special=set()))
         return out
 
+    def encode_many(self, texts, num_threads=None):
+        """Encode a list of strings in one call; ids are identical to encode().
+
+        This is the fast path for a multi-GB corpus. tiktoken's `encode_batch`
+        releases the GIL and splits the work across threads internally, while
+        `encode` is strictly single-threaded per call. Measured on one machine
+        (1.5 MB, 100k-char strings): encode 53 MB/s, encode_batch 96 MB/s.
+
+        `num_threads` matters more than it looks: tiktoken defaults to 8
+        threads *per call*, independent of the core count, so on a wide EPYC
+        that silently caps throughput. Measured on a 10-core box: 1 thread
+        34 MB/s, 2 -> 62, 4 -> 96, 8 -> 91, 10 -> 94. Four is the knee here.
+        When running a process pool, set this to cores/workers so the two
+        layers of parallelism do not fight each other.
+
+        Falls back to per-string encode when tiktoken is too old to have
+        `encode_batch`, so the ids never depend on the tiktoken version.
+        """
+        if not texts:
+            return []
+        batch = getattr(self._encoding, "encode_batch", None)
+        if batch is None:  # pragma: no cover - very old tiktoken
+            return [self.encode(t) for t in texts]
+        if num_threads is None:
+            return batch(list(texts), allowed_special=set())
+        return batch(list(texts), num_threads=num_threads, allowed_special=set())
+
     def decode(self, ids):
         return self._encoding.decode([int(i) for i in ids])
 
@@ -959,6 +986,12 @@ def tokenizer_from_checkpoint(checkpoint):
             from .finetune import ChatTokenWrapper
 
             return ChatTokenWrapper.from_dict(saved)
+        if kind == "hub":
+            # A vocabulary taken from a pre-tokenized corpus. The payload
+            # carries tokenizer.json inline, so this loads offline.
+            from .hf_data import HubTokenizer
+
+            return HubTokenizer.from_dict(saved)
         raise SystemExit(f"ERROR: unknown tokenizer type {kind!r} in checkpoint")
     # Legacy checkpoints: character vocabulary only.
     if "chars_mapping" in checkpoint:

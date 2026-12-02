@@ -18,6 +18,7 @@ Usage:
 """
 import difflib
 import json
+import os
 
 # Role names used by different dataset families, mapped onto the two speakers.
 USER_ROLES = {"user", "human", "prompter", "question"}
@@ -47,6 +48,278 @@ def _import_datasets():
             "(it is listed in requirements.txt as optional)"
         )
     return datasets
+
+
+def _import_tokenizers():
+    try:
+        import tokenizers
+    except ImportError:
+        raise SystemExit(
+            "ERROR: --tokenized-dataset needs the 'tokenizers' package to read "
+            "the dataset's own vocabulary.\n"
+            "Install it with:  pip install tokenizers"
+        )
+    return tokenizers
+
+
+def _import_pyarrow():
+    try:
+        import pyarrow.parquet as parquet
+    except ImportError:
+        raise SystemExit(
+            "ERROR: --tokenized-dataset needs 'pyarrow' to read parquet shards.\n"
+            "Install it with:  pip install pyarrow"
+        )
+    return parquet
+
+
+def iter_token_arrays(
+    name,
+    config=None,
+    split="train",
+    max_tokens=None,
+    max_shards=None,
+    column="token_ids",
+    streaming=True,
+):
+    """Yield int32 numpy arrays of pre-tokenized ids from a parquet dataset.
+
+    For corpora that were tokenized *before* the run, such as
+    anisoleai/fineweb-tokenized. Nothing is encoded here: the ids are read
+    straight from disk, so tokenizing costs zero CPU. That is the whole point
+    -- the corpus arrives already in the form the trainer wants.
+
+    The stored dtype is uint16 (52k vocabulary fits in it and halves the bytes
+    on disk), but a `TokenStore` is int32, so each array is widened here.
+    Passing uint16 through unchanged would produce a file that trains happily
+    on garbage: every two ids would be reinterpreted as one int32.
+
+    `max_tokens` / `max_shards` bound the *download*, not just the training
+    run: aniseleai/fineweb-tokenized is multiple TB, and `streaming=True`
+    pulls each shard on demand, so stopping at the limit means the later
+    shards are never fetched.
+
+    Row groups are the unit of streaming, not rows. Each row is one flat block
+    of ~1M ids, so yielding per row keeps peak memory at one block instead of
+    one shard (2.5 GB) or the whole corpus (terabytes).
+
+    Documents are separated by an <EOS> id inside the stream already, so there
+    is nothing to join and no separator to add.
+    """
+    parquet = _import_pyarrow()
+    datasets = _import_datasets()
+    dataset = _load_dataset(datasets, name, config, split, streaming)
+
+    total = 0
+    produced = 0
+    blocks = 0
+    for row_group in _iter_row_groups(dataset, parquet, max_shards=max_shards):
+        if column not in row_group.column_names:
+            raise SystemExit(
+                f"ERROR: {name!r} has no {column!r} column (found: "
+                f"{', '.join(row_group.column_names) or 'none'}).\n"
+                "This dataset may hold text rather than tokens; use "
+                "--hf-dataset for a text corpus, or --tokenized-column to name "
+                "the id column."
+            )
+        column_data = row_group[column]
+        for value in column_data:
+            ids = _to_int32(value)
+            if ids.size == 0:
+                continue
+            # Trim the last block so the corpus ends on the requested limit
+            # instead of overshooting by up to a row (~1M ids).
+            if max_tokens is not None and total + ids.size > max_tokens:
+                ids = ids[: max_tokens - total]
+            if ids.size == 0:
+                break
+            produced += ids.size
+            blocks += 1
+            yield ids
+            total += ids.size
+            if max_tokens is not None and total >= max_tokens:
+                break
+        if max_tokens is not None and total >= max_tokens:
+            break
+
+    if produced == 0:
+        raise SystemExit(
+            f"ERROR: no token ids in {name!r} (split {split!r}, column {column!r}).\n"
+            "This dataset may hold text rather than tokens; use --hf-dataset "
+            "for a text corpus, or --tokenized-column to name the id column."
+        )
+    print(
+        f"READ {produced:,} token ids from {blocks:,} parquet blocks "
+        f"(no encoding needed)"
+    )
+
+
+def _to_int32(value):
+    """Widen one token block to a flat int32 numpy array.
+
+    Handles the three shapes a parquet token column can present: a pyarrow
+    ChunkedArray (`.to_numpy(zero_copy_only=False)` avoids building a Python
+    list of millions of ints first), a plain sequence, or a scalar.
+    """
+    import numpy as np
+
+    if hasattr(value, "to_numpy"):
+        array = value.to_numpy(zero_copy_only=False)
+    elif hasattr(value, "flatten") and hasattr(value, "dtype"):
+        array = value
+    else:
+        array = np.asarray(value)
+    array = np.asarray(array)
+    if array.ndim == 0:
+        array = array.reshape(1)
+    elif array.ndim > 1:
+        array = array.reshape(-1)
+    if array.size == 0:
+        return np.empty(0, dtype=np.int32)
+    if array.dtype == np.int32:
+        return array
+    # uint16 -> int32 is an exact widening, so no value can change meaning.
+    return array.astype(np.int32, copy=False)
+
+
+def _iter_row_groups(dataset, parquet, max_shards=None):
+    """Yield pyarrow tables for each parquet row group of a dataset.
+
+    A streamed HF dataset iterates rows; that is the wrong granularity for a
+    token corpus, where each row is one huge list and per-row Python overhead
+    is pure waste. Row groups are read directly so the tokens stay in pyarrow
+    buffers until they are written.
+
+    `max_shards` stops after that many parquet files. With a streaming
+    dataset the files are fetched lazily, so this genuinely caps the download
+    rather than reading a capped slice of a fully-downloaded corpus.
+
+    Two dataset shapes are handled: a streaming dataset (parquet read lazily)
+    and a loaded one (already converted to an Arrow cache file, which cannot
+    be re-read as parquet -- its rows are yielded directly instead).
+    """
+    # datasets >=2.x exposes the underlying parquet files for a streamed shard.
+    try:
+        files = dataset._ex_iterable.kwargs["files"]  # noqa: SLF001
+    except (AttributeError, KeyError, TypeError):
+        files = None
+    if files:
+        if max_shards is not None:
+            files = files[:max_shards]
+        for path in files:
+            parquet_file = parquet.ParquetFile(path)
+            for index in range(parquet_file.num_row_groups):
+                yield parquet_file.read_row_group(index)
+        return
+
+    paths = _shard_paths(dataset)
+    if paths:
+        if max_shards is not None:
+            paths = paths[:max_shards]
+        for path in paths:
+            parquet_file = parquet.ParquetFile(path)
+            for index in range(parquet_file.num_row_groups):
+                yield parquet_file.read_row_group(index)
+        return
+
+    # A non-streaming dataset: rows are already decoded from the Arrow cache.
+    # Wrap each row so callers see the same {column: value} mapping.
+    import pyarrow as pa
+
+    for row in dataset:
+        yield pa.table({name: [value] for name, value in row.items()})
+
+
+def _shard_paths(dataset):
+    """Local parquet paths behind a dataset; [] when it was already converted.
+
+    `load_dataset(..., streaming=False)` caches rows as `.arrow`, not
+    `.parquet`, so this legitimately returns nothing for that shape. It must
+    not return the `.arrow` file: ParquetFile would misread it.
+    """
+    entries = getattr(dataset, "cache_files", None) or []
+    return [
+        entry["filename"] for entry in entries
+        if str(entry.get("filename", "")).endswith(".parquet")
+    ]
+
+
+def load_tokenizer_from_dataset(name):
+    """Load the tokenizer that produced `name`'s ids, from its own repository.
+
+    A tokenized corpus is only meaningful with the vocabulary that made it.
+    The ids are indices into *that* BPE, so training with any other tokenizer
+    (or a different vocab_size) would produce a model whose embedding rows have
+    nothing to do with the tokens it was fed.
+
+    `name` may be a hub repo id or a local path -- either a `tokenizer.json`
+    or a directory containing one, which is what makes an offline run possible.
+    """
+    tokenizers = _import_tokenizers()
+    if os.path.isdir(name):
+        candidate = os.path.join(name, "tokenizer.json")
+        if os.path.exists(candidate):
+            name = candidate
+    if os.path.exists(name):
+        return tokenizers.Tokenizer.from_file(name)
+    return tokenizers.Tokenizer.from_pretrained(name)
+
+
+class HubTokenizer:
+    """Adapt a `tokenizers.Tokenizer` to the interface the trainer expects.
+
+    The trainer and `model.py` call `encode(text)` -> list[int],
+    `decode(ids)` -> str and read `vocab_size`, which is what CharTokenizer and
+    the BPE classes provide. Wrapping keeps that contract so a checkpoint
+    trained on a hub vocabulary loads through the same code path as any other.
+    """
+
+    def __init__(self, tokenizer, name, eos_id=None):
+        self.tokenizer = tokenizer
+        self.name = name
+        # The real vocabulary is base vocab + added tokens, and the embedding
+        # must be exactly this tall or ids fall off the end of the table.
+        self.vocab_size = tokenizer.get_vocab_size(with_added_tokens=True)
+        self.eos_id = eos_id if eos_id is not None else self._find_eos()
+
+    def _find_eos(self):
+        """Locate EOS by name; the corpus uses it as the document separator."""
+        for candidate in ("<EOS>", "<eos>", "</s>", "<|endoftext|>"):
+            found = self.tokenizer.token_to_id(candidate)
+            if found is not None:
+                return found
+        return None
+
+    def encode(self, text):
+        return self.tokenizer.encode(text, add_special_tokens=False).ids
+
+    def decode(self, ids):
+        return self.tokenizer.decode(
+            [int(i) for i in ids], skip_special_tokens=False
+        )
+
+    def to_dict(self):
+        """Serialise the tokenizer *inline* so the checkpoint is self-contained.
+
+        Storing only the repo name would make the checkpoint depend on the hub
+        staying reachable and unchanged; a tokenized corpus has no other way to
+        recover its vocabulary. `to_str()` is the whole tokenizer.json.
+        """
+        return {
+            "type": "hub",
+            "name": self.name,
+            "eos_id": self.eos_id,
+            "tokenizer_json": self.tokenizer.to_str(),
+        }
+
+    @classmethod
+    def from_dict(cls, saved):
+        tokenizers = _import_tokenizers()
+        raw = tokenizers.Tokenizer.from_str(saved["tokenizer_json"])
+        return cls(raw, saved.get("name", "<checkpoint>"), saved.get("eos_id"))
+
+    def __repr__(self):
+        return f"HubTokenizer({self.name!r}, vocab={self.vocab_size:,})"
 
 
 def _find_column(example, candidates):

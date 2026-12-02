@@ -63,6 +63,52 @@ def write_tokens(path, chunks, progress=None):
     return total
 
 
+def write_token_arrays(path, blocks, progress=None):
+    """Append already-widened int32 arrays to `path`; return the token count.
+
+    The counterpart of `write_tokens` for corpora that arrived tokenized. No
+    encoding happens here at all -- the arrays come off disk as ids and are
+    written straight out -- so this is bounded by disk speed rather than CPU.
+
+    Accepts a numpy int32 array or an `array.array("i")`, the two things a
+    caller can plausibly produce. Both are C buffers, so `memoryview` hands
+    their bytes to `write()` without an element-by-element copy -- the same
+    reason `tokens_to_bytes` exists.
+    """
+    total = 0
+    with open(path, "wb", buffering=1 << 20) as handle:
+        for block in blocks:
+            if block is None:
+                continue
+            count = len(block)
+            if not count:
+                continue
+            handle.write(_as_int32_bytes(block))
+            total += count
+            if progress is not None:
+                progress(total)
+    return total
+
+
+def _as_int32_bytes(block):
+    """Return the raw bytes of an int32 sequence, refusing anything else.
+
+    Reinterpreting the wrong width here would not raise: it would silently
+    write a file whose every second id is garbage. Checking the item size
+    turns that into an error at the point of the mistake rather than a model
+    that trains on noise.
+    """
+    view = memoryview(block)
+    if view.format == "i":
+        return view.cast("B")
+    if view.itemsize != ITEM_BYTES:
+        raise ValueError(
+            f"expected {ITEM_BYTES}-byte ints, got {view.itemsize}-byte "
+            f"({view.format!r}); convert with .astype(numpy.int32) first"
+        )
+    return view.cast("B")
+
+
 class TokenStore:
     """A read-only, memory-mapped array of token ids."""
 

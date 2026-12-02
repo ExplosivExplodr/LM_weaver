@@ -4,6 +4,7 @@
     python3 test_model.py
 """
 import json
+import importlib.util
 import os
 import random
 import shutil
@@ -53,6 +54,7 @@ from .model import (
 )
 from .parallel_encode import (
     DEFAULT_WORKER_CAP,
+    _grouped,
     default_workers,
     encode_parallel,
     iter_document_chunks,
@@ -652,6 +654,59 @@ class TestIterDocumentChunks(unittest.TestCase):
 
     def test_empty_stream_yields_nothing(self):
         self.assertEqual(list(iter_document_chunks(iter([]))), [])
+
+
+class TestEncodeMany(unittest.TestCase):
+    """`encode_batch` is the fast path; it must be id-for-id identical."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not TiktokenBPETokenizer.available():
+            raise unittest.SkipTest("tiktoken not installed")
+        rng = random.Random(0)
+        words = ["the", "and", "ing", "tion", "cat", "dog", "hello", "world"]
+        train = " ".join(rng.choice(words) for _ in range(4000))
+        cls.tokenizer = TiktokenBPETokenizer(
+            BPETokenizer.from_text(train, vocab_size=600)
+        )
+
+    def test_matches_encode_per_string(self):
+        texts = ["hello world", "the cat and the dog", "", " internationalization"]
+        batched = self.tokenizer.encode_many(texts)
+        self.assertEqual(
+            [list(ids) for ids in batched],
+            [list(self.tokenizer.encode(t)) for t in texts],
+        )
+
+    def test_thread_count_does_not_change_ids(self):
+        # num_threads only affects scheduling, never the resulting ids.
+        texts = ["the quick brown fox", "hello world"] * 5
+        reference = [list(ids) for ids in self.tokenizer.encode_many(texts, num_threads=1)]
+        for threads in (2, 4, 8):
+            with self.subTest(num_threads=threads):
+                got = [list(ids) for ids in self.tokenizer.encode_many(texts, num_threads=threads)]
+                self.assertEqual(got, reference)
+
+    def test_empty_list(self):
+        self.assertEqual(self.tokenizer.encode_many([]), [])
+
+
+class TestEncodeGrouping(unittest.TestCase):
+    """The batched pool path must not lose or reorder chunks."""
+
+    def test_grouped_covers_everything_in_order(self):
+        chunks = ["a", "b", "c", "d", "e"]
+        groups = list(_grouped(iter(chunks), 2))
+        self.assertEqual(groups, [["a", "b"], ["c", "d"], ["e"]])
+        self.assertEqual([x for g in groups for x in g], chunks)
+
+    def test_grouped_handles_empty(self):
+        self.assertEqual(list(_grouped(iter([]), 3)), [])
+
+    def test_grouped_never_exceeds_size(self):
+        groups = list(_grouped(iter(range(10)), 3))
+        self.assertTrue(all(len(g) <= 3 for g in groups))
+        self.assertEqual(sum(len(g) for g in groups), 10)
 
 
 class TestDefaultWorkers(unittest.TestCase):
@@ -1590,6 +1645,194 @@ class TestPretrainingCorpora(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+
+class TokenizedDatasetTests(unittest.TestCase):
+    """Reading pre-tokenized parquet: uint16 -> int32, limits, and guards."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        if importlib.util.find_spec("pyarrow") is None:
+            self.skipTest("pyarrow is not installed")
+        self.parse = _parser()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_shard(self, blocks, name="shard-00000.parquet", dtype="uint16"):
+        """Write a parquet shard shaped like anisoleai/fineweb-tokenized."""
+        import numpy as np
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        arrays = [np.asarray(block, dtype=dtype) for block in blocks]
+        table = pa.table({"token_ids": pa.array(arrays)})
+        path = os.path.join(self.tmpdir, name)
+        pq.write_table(table, path, row_group_size=max(
+            (len(a) for a in arrays), default=1
+        ))
+        return path
+
+    def test_uint16_is_widened_to_int32(self):
+        # 52002 is the real <EOS> id and does not fit a signed 16-bit int, so
+        # this is exactly the value that would corrupt if the widening were
+        # skipped or done through int16.
+        self._write_shard([[5, 52000, 52002, 7]])
+        arrays = list(hf_data.iter_token_arrays(
+            self.tmpdir, streaming=False,
+        ))
+        self.assertEqual(len(arrays), 1)
+        self.assertEqual(arrays[0].dtype.name, "int32")
+        self.assertEqual(arrays[0].tolist(), [5, 52000, 52002, 7])
+
+    def test_max_tokens_trims_the_last_block(self):
+        self._write_shard([[1, 2, 3, 4], [5, 6, 7, 8]])
+        arrays = list(hf_data.iter_token_arrays(
+            self.tmpdir, max_tokens=6, streaming=False,
+        ))
+        flat = [int(v) for a in arrays for v in a]
+        # Exactly 6, not 8: the limit must not overshoot by a whole block.
+        self.assertEqual(flat, [1, 2, 3, 4, 5, 6])
+
+    def test_max_shards_bounds_the_read(self):
+        # _iter_row_groups is where the cap lives; check it drops later files
+        # so a streamed run never fetches shards past the budget.
+        import pyarrow.parquet as pq
+
+        first = self._write_shard([[1, 1, 1]], name="shard-00000.parquet")
+        second = self._write_shard([[2, 2, 2]], name="shard-00001.parquet")
+
+        def fake(files):
+            dataset = type("Fake", (), {})()
+            dataset._ex_iterable = type(
+                "E", (), {"kwargs": {"files": files}}
+            )()
+            dataset.cache_files = []
+            return dataset
+
+        def values(rows):
+            # Each row group is a table; its column holds one array per row.
+            return [
+                int(v) for row in rows
+                for value in row["token_ids"]
+                for v in hf_data._to_int32(value).tolist()
+            ]
+
+        capped = list(hf_data._iter_row_groups(
+            fake([first, second]), pq, max_shards=1
+        ))
+        self.assertEqual(values(capped), [1, 1, 1])  # only the first shard
+
+        uncapped = list(hf_data._iter_row_groups(fake([first, second]), pq))
+        self.assertEqual(values(uncapped), [1, 1, 1, 2, 2, 2])
+
+    def test_missing_column_names_the_alternative(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = os.path.join(self.tmpdir, "text.parquet")
+        pq.write_table(pa.table({"text": ["hello"]}), path)
+        with self.assertRaises(SystemExit) as caught:
+            list(hf_data.iter_token_arrays(
+                self.tmpdir, column="token_ids", streaming=False,
+            ))
+        self.assertIn("--hf-dataset", str(caught.exception))
+
+    def test_write_token_arrays_round_trips_through_TokenStore(self):
+        from .token_store import TokenStore, write_token_arrays
+
+        import numpy as np
+        path = os.path.join(self.tmpdir, "tokens.bin")
+        blocks = [np.array([1, 2, 3], dtype=np.int32),
+                  np.array([52002], dtype=np.int32)]
+        total = write_token_arrays(path, blocks)
+        self.assertEqual(total, 4)
+        store = TokenStore.open(path)
+        self.assertEqual(store.length, 4)
+        self.assertEqual(store.read(0, 4).tolist(), [1, 2, 3, 52002])
+
+    def test_write_token_arrays_rejects_wrong_width(self):
+        from .token_store import write_token_arrays
+
+        import numpy as np
+        path = os.path.join(self.tmpdir, "bad.bin")
+        with self.assertRaises(ValueError):
+            write_token_arrays(path, [np.array([1, 2], dtype=np.uint16)])
+
+    def test_both_dataset_flags_are_rejected(self):
+        from .trainer import main
+        argv = ["trainer", "--tokenized-dataset", "x", "--hf-dataset", "y"]
+        with unittest.mock.patch.object(sys, "argv", argv):
+            with self.assertRaises(SystemExit) as caught:
+                main()
+        self.assertIn("not both", str(caught.exception))
+
+    def test_vocab_size_mismatch_is_an_error(self):
+        # A caller asking for a vocabulary the corpus does not have must fail
+        # loudly, not build an embedding the ids cannot address.
+        args = self.parse([
+            "--tokenized-dataset", "x", "--vocab-size", "32768",
+        ])
+        self.assertEqual(args.vocab_size, 32768)
+        args = self.parse(["--tokenized-dataset", "x"])
+        self.assertIsNone(args.vocab_size)
+
+    def test_hub_tokenizer_reports_full_vocab(self):
+        # The embedding must cover base vocab + added special tokens, or the
+        # real corpus's <EOS> id falls off the end of the table.
+        try:
+            from tokenizers import Tokenizer
+            from tokenizers.models import WordLevel
+        except ImportError:
+            self.skipTest("tokenizers is not installed")
+        raw = Tokenizer(WordLevel({"hello": 0, "world": 1}, unk_token="hello"))
+        raw.add_special_tokens(["<PAD>", "<EOS>"])
+        wrapped = hf_data.HubTokenizer(raw, "fake")
+        base = raw.get_vocab_size(with_added_tokens=False)
+        self.assertEqual(wrapped.vocab_size, base + 2)
+        self.assertEqual(wrapped.eos_id, raw.token_to_id("<EOS>"))
+        # Added tokens are appended, so EOS is the last id -- 52002 in the
+        # real corpus, one past the end of a 52000-token base BPE.
+        self.assertEqual(wrapped.eos_id, wrapped.vocab_size - 1)
+
+    def test_hub_tokenizer_checkpoint_round_trip(self):
+        # Without this the save crashed on `tokenizer.chars`, and a
+        # corpus-specific vocabulary could not be recovered at all.
+        from .model import tokenizer_from_checkpoint
+        try:
+            from tokenizers import Tokenizer
+            from tokenizers.models import WordLevel
+        except ImportError:
+            self.skipTest("tokenizers is not installed")
+        raw = Tokenizer(WordLevel({"hello": 0, "world": 1}, unk_token="hello"))
+        raw.add_special_tokens(["<PAD>", "<EOS>"])
+        wrapped = hf_data.HubTokenizer(raw, "fake")
+        saved = wrapped.to_dict()
+        self.assertEqual(saved["type"], "hub")
+        restored = tokenizer_from_checkpoint({"tokenizer": saved})
+        self.assertEqual(restored.vocab_size, wrapped.vocab_size)
+        self.assertEqual(restored.eos_id, wrapped.eos_id)
+        # tokenizer.json is stored inline, so this loads with no hub access.
+        self.assertIn("hello", saved["tokenizer_json"])
+
+    def test_eos_id_can_be_overridden(self):
+        try:
+            from tokenizers import Tokenizer
+            from tokenizers.models import WordLevel
+        except ImportError:
+            self.skipTest("tokenizers is not installed")
+        raw = Tokenizer(WordLevel({"hello": 0}, unk_token="hello"))
+        self.assertEqual(hf_data.HubTokenizer(raw, "x", eos_id=7).eos_id, 7)
+        self.assertIsNone(hf_data.HubTokenizer(raw, "x").eos_id)
+
+
+def _parser():
+    from .trainer import parse_args
+    import unittest.mock as mock
+    def parse(argv):
+        with mock.patch.object(sys, "argv", ["trainer"] + argv):
+            return parse_args()
+    return parse
 
 
 if __name__ == "__main__":

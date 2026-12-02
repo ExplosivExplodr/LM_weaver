@@ -18,8 +18,21 @@ import multiprocessing as mp
 import os
 
 # Text per task. Large enough that pickling overhead is negligible, small
-# enough that workers stay balanced. ~1 MB is roughly 1s of encoding.
-CHUNK_CHARS = 1_000_000
+# enough that workers stay balanced.
+#
+# Smaller chunks are now preferable: tiktoken's `encode_batch` parallelises
+# across the strings in one call, and measured throughput on a 1 MB sample was
+# 97 MB/s with 100k-char strings vs 51 MB/s for a single huge string. Two
+# levels of batching recover the per-task efficiency: BATCH_CHUNKS chunks make
+# one task (~500k chars), and `chunksize` tasks go to a worker per dispatch.
+CHUNK_CHARS = 100_000
+BATCH_CHUNKS = 5
+
+# tiktoken's `encode_batch` defaults to 8 threads per call regardless of the
+# machine, and measured throughput stops improving past ~4 (34 MB/s at 1
+# thread, 62 at 2, 96 at 4, 91 at 8, 94 at 10). Cap single-process encoding at
+# the knee so a wide machine does not spend 8 threads to gain nothing.
+TIKTOKEN_THREAD_CAP = 4
 
 # Encoding is memory-bandwidth bound, not core bound: measured throughput
 # plateaus at ~4 workers and adding more buys nothing. 1 worker = 35 MB/s,
@@ -184,12 +197,24 @@ def _last_word_start(text, floor, end):
 # children inherit a working reference and 'spawn' children get it via the
 # initializer's argument (which pickles it once per worker, not per task).
 _WORKER_TOKENIZER = None
+# Threads per worker for tiktoken's internal batching. Set by the parent so a
+# pool of N workers splits the cores instead of each worker asking for 8.
+_WORKER_THREADS = None
 
 
-def _init_worker(tokenizer=None):
-    global _WORKER_TOKENIZER
+def _init_worker(tokenizer=None, threads=None):
+    global _WORKER_TOKENIZER, _WORKER_THREADS
     if tokenizer is not None:
         _WORKER_TOKENIZER = tokenizer
+    _WORKER_THREADS = threads
+
+
+def _encode_batch_with(tokenizer, texts, num_threads=None):
+    """Encode a list of texts with `tokenizer`, using its batched path if any."""
+    encode_many = getattr(tokenizer, "encode_many", None)
+    if encode_many is None or len(texts) == 1:
+        return [tokenizer.encode(text) for text in texts]
+    return encode_many(texts, num_threads=num_threads)
 
 
 def _encode_chunk(text):
@@ -202,30 +227,81 @@ def _encode_chunk(text):
     return worker.encode(text)
 
 
-def encode_parallel(chunks, tokenizer, workers=None, chunksize=4):
+def _encode_batch(texts):
+    """Worker entry point: list of texts -> list of id lists.
+
+    Encoding several chunks per task is what makes tiktoken's `encode_batch`
+    pay off: it parallelises across the strings in one call, so a task
+    carrying one string gets no benefit. Order is preserved, so the caller
+    still sees chunks in corpus order.
+    """
+    worker = _WORKER_TOKENIZER
+    if worker is None:  # pragma: no cover - guarded by the parent setting it
+        raise RuntimeError(
+            "encode_parallel worker started without a tokenizer; this is a bug"
+        )
+    return _encode_batch_with(worker, texts, num_threads=_WORKER_THREADS)
+
+
+def _grouped(chunks, size):
+    """Group an iterable into lists of at most `size` items.
+
+    Groups are formed lazily as chunks arrive, so a streamed corpus is never
+    buffered beyond one group.
+    """
+    batch = []
+    for chunk in chunks:
+        batch.append(chunk)
+        if len(batch) >= size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def encode_parallel(chunks, tokenizer, workers=None, chunksize=4,
+                    batch_chunks=BATCH_CHUNKS, threads_per_worker=None):
     """Yield id lists for each text chunk, encoded by a process pool.
 
-    Falls back to plain single-process encoding when `workers` is 1 or when a
-    pool cannot be started (some sandboxes forbid semaphores).
+    Two levels of batching, both of which matter on a many-core machine:
+
+    - `batch_chunks` chunks go into one task, so a worker calls tiktoken's
+      `encode_batch` on several strings at once (its internal threading only
+      engages with multiple strings).
+    - `chunksize` tasks go to a worker per dispatch, so per-task pickling
+      cost stays low relative to the work.
+
+    `threads_per_worker` defaults to `available cores / workers` so the pool
+    and tiktoken's internal thread pool divide the machine instead of both
+    claiming it. Order is always preserved. Falls back to plain
+    single-process encoding when `workers` is 1 or when a pool cannot be
+    started (some sandboxes forbid semaphores).
     """
     workers = workers or default_workers()
+    cores = os.cpu_count() or 1
     if workers <= 1:
-        for chunk in chunks:
-            yield tokenizer.encode(chunk)
+        threads = threads_per_worker or min(cores, TIKTOKEN_THREAD_CAP)
+        for batch in _grouped(chunks, max(1, batch_chunks)):
+            for ids in _encode_batch_with(tokenizer, batch, num_threads=threads):
+                yield ids
         return
+
+    if threads_per_worker is None:
+        threads_per_worker = max(1, cores // workers)
 
     # The parent must hold the reference *before* forking: fork children copy
     # the parent's memory, so this is what lets them encode without pickling
     # the tokenizer per task.
-    global _WORKER_TOKENIZER
+    global _WORKER_TOKENIZER, _WORKER_THREADS
     _WORKER_TOKENIZER = tokenizer
+    _WORKER_THREADS = threads_per_worker
 
     methods = mp.get_all_start_methods()
     method = "fork" if "fork" in methods else "spawn"
     context = mp.get_context(method)
-    # 'fork' inherits the module global; 'spawn' re-imports the module, so the
+    # 'fork' inherits the module globals; 'spawn' re-imports the module, so the
     # tokenizer has to travel through initargs there.
-    args = (None if method == "fork" else tokenizer,)
+    args = (None if method == "fork" else tokenizer, threads_per_worker)
     try:
         pool = context.Pool(workers, initializer=_init_worker, initargs=args)
     except (OSError, ValueError):
@@ -234,4 +310,9 @@ def encode_parallel(chunks, tokenizer, workers=None, chunksize=4):
             yield tokenizer.encode(chunk)
         return
     with pool:
-        yield from pool.imap(_encode_chunk, chunks, chunksize=chunksize)
+        for group in pool.imap(
+            _encode_batch, _grouped(chunks, max(1, batch_chunks)),
+            chunksize=chunksize,
+        ):
+            for ids in group:
+                yield ids

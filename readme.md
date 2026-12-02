@@ -145,6 +145,43 @@ python3 trainer.py --hf-dataset HuggingFaceFW/fineweb-edu \
 `--hf-max-examples` still applies, but for pretraining it counts *documents*,
 so the useful knob there is `--min-chars` plus however many steps you run.
 
+### Training on a corpus that is already tokenized
+
+If someone has published the *tokens* rather than the text (for example
+`anisoleai/fineweb-tokenized`, a uint16 dump of a 52,005-token BPE), there is
+nothing to encode and the tokenizer step can be skipped entirely:
+
+```bash
+python3 trainer.py --tokenized-dataset anisoleai/fineweb-tokenized \
+    --tokenized-max-tokens 1000000000 \
+    --preset modern --n-embd 1536 --n-head 12 --n-layer 16 \
+    --block-size 2048 --batch-size 24 --steps 70000
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--tokenized-dataset` | dataset of token ids; ids are read straight from parquet |
+| `--tokenized-column` | column holding the ids (default `token_ids`) |
+| `--tokenized-max-tokens` | stop after N tokens (the download bound, see below) |
+| `--tokenized-max-shards` | stop after N parquet shards (~2B tokens each) |
+| `--tokenized-tokenizer` | repo/path holding `tokenizer.json`, if not the data repo |
+| `--tokenized-eos` | EOS id, used to place the val split (`<EOS>` is detected) |
+
+Three things worth knowing:
+
+* **The corpus fixes the vocabulary.** The ids are indices into the tokenizer
+  that produced them, so `--vocab-size` must be left unset; passing one that
+  disagrees is an error rather than a silently wrong embedding. `--tokenizer`
+  is ignored on this path. The checkpoint stores `tokenizer.json` inline, so it
+  reloads without hub access.
+* **The dataset is multiple TB, so always pass a budget.** `--tokenized-max-tokens`
+  is what bounds the *download*: shards are streamed in order and later ones are
+  never fetched, so 1B tokens costs 1B tokens of network, not 8 TB.
+* **Copies, then trains.** The ids are widened uint16 -> int32 into the same
+  token cache the text path uses (an 8B-token budget is ~32 GB on disk), so the
+  copy is disk-bound and uses no CPU. `--reuse-tokens` and the cache key work
+  exactly as they do for `--hf-dataset`.
+
 ## 3. Train the Model
 
 ```bash
@@ -327,7 +364,7 @@ python3 trainer.py --tokenizer bpe --vocab-size 32768 \
 | 2,048 | ~2.2 | ~4.4 KB |
 | 32,768 | ~2.8 | ~5.7 KB |
 
-Measured on 3 MB of source-code-like text on an M4. Technical prose with long
+Measured on 3 MB of source-code-like text on an Apple M4. Technical prose with long
 identifiers compresses less than English chatbots do; for ordinary chat text
 expect closer to 3.5-4 chars/token, i.e. ~8 KB in a 2048-token block.
 
@@ -368,10 +405,10 @@ This matters only when encoding dominates: for a 40 GB corpus it is roughly
 `bpe` keeps the dependency count at zero.
 
 Training the vocabulary happens once, at the start of training. Work scales
-with the number of distinct words rather than corpus length. Measured on an M4:
-3 MB of text takes **~2 s** for vocab=3000 and **~24 s** for vocab=8000 on a
-36 MB corpus. Very small corpora stop early -- a merge is only kept if the pair
-occurs twice.
+with the number of distinct words rather than corpus length. Measured on an 
+Apple M4: 3 MB of text takes **~2 s** for vocab=3000 and **~24 s** for 
+vocab=8000 on a 36 MB corpus. Very small corpora stop early -- a merge is only
+kept if the pair occurs twice.
 
 **Vocabulary training is serial, and parallelising it does not help.** It was
 tried two ways, both measured, and both reverted or left off by default:
@@ -423,7 +460,7 @@ The pipeline is now:
 5. draw each batch as a random window from that file.
 
 Nothing bigger than a few chunks is ever resident, so **memory no longer scales
-with corpus size**. Measured on an M4 (peak resident memory during tokenizing):
+with corpus size**. Measured on an Apple M4 (peak resident memory during tokenizing):
 
 | corpus | tokens | time | peak RSS |
 |-------:|-------:|-----:|---------:|
@@ -431,33 +468,54 @@ with corpus size**. Measured on an M4 (peak resident memory during tokenizing):
 | 68 MB | 10.3 M | 31 s | 680 MB |
 
 The growth you see is the raw text itself (it is read as a string before
-chunking), not the tokens. With `--tokenizer tiktoken` encoding runs at about
-**35 MB/s per process**, and adding workers helps only up to a point:
+chunking), not the tokens.
 
-| workers | throughput | |
-|---|---|---|
-| 1 | 35 MB/s | |
-| 2 | 55 MB/s | |
-| 4 | 88 MB/s | |
-| 8 | 92 MB/s | ← plateau |
-| 10 | 92 MB/s | no gain |
+#### Two knobs, because tiktoken has two kinds of parallelism
 
-Encoding is **memory-bandwidth bound, not core bound**. That is why the default
-is `min(cores, 8)` rather than one process per core: on a 48- or 96-core EPYC
-the extra processes would each add a fork, a warm-up and ~13 MB of memory while
-adding nothing to throughput. Set `--tokenize-workers` explicitly if you want to
-try a different number -- there is no harm in it, there is just usually no gain
-past 8.
+`--tokenizer tiktoken` uses tiktoken's `encode_batch`, which spreads a batch of
+strings across **threads** inside one call, and `--tokenize-workers` runs
+several **processes**, each with its own GIL. Total parallelism is roughly
+`workers x --tokenize-threads`, and the split matters more than the product.
+Measured on a 10-core machine, tokenizing a 20 MB corpus:
 
-Memory per worker is small because the pool is forked from the parent: the
-~190 MB of torch the parent has already imported is shared copy-on-write rather
-than duplicated. Measured cost is ~13 MB per extra worker, so 48 workers is
-about 0.8 GB in total -- not 48 x 190 MB = 9 GB.
+| workers | threads | total | throughput |
+|---|---|---|---|
+| 1 | 10 | 10 | 65 MB/s |
+| 8 | 1 | 8 | 78 MB/s |
+| 4 | 2 | 8 | 106 MB/s |
+| 8 | 2 | 16 | 95 MB/s |
+| 4 | 4 | 16 | **113 MB/s** |
+
+Two things to take from this. First, **processes beat threads at equal
+parallelism** (4x2 = 106 vs 8x1 = 78): threads share one GIL, processes do not.
+Second, more total parallelism helps a little past the core count but the curve
+is very flat, so the winning region is a handful of processes with a couple of
+threads each rather than either extreme.
+
+One problem this fixes: tiktoken defaults to **8 threads per call regardless of
+the machine**. On an AMD EPYC it silently caps each call at 8 threads and all the
+compute of that cpu gets wasted, so `--tokenize-threads` is worth setting explicitly.
+Defaults now derive it as `cores / workers`.
+
+`CHUNK_CHARS` is 100k rather than 1 MB for the same reason: `encode_batch`
+parallelises across the strings in one call, and 100k-character strings measured
+97 MB/s against 51 MB/s for one big string.
+
+There is no fixed answer that is optimal on every CPU, so measure it:
 
 ```bash
-# 8 processes (the default on a machine with 8+ cores)
-python3 trainer.py --data big.txt --tokenizer tiktoken
+# 20 MB or so is enough to get a stable number
+for w in 2 4 8; do
+  for t in 1 2 4; do
+    python3 trainer.py --data sample.txt --tokenizer tiktoken \
+      --tokenize-workers $w --tokenize-threads $t \
+      --token-cache /tmp/t.bin --steps 1 2>&1 | grep -oE '[0-9.]+ MB/s'
+    rm -f /tmp/t.bin
+  done
+done
+```
 
+```bash
 # keep the token file somewhere with room (it is 4 bytes per token)
 python3 trainer.py --data big.txt --token-cache /scratch/tokens.bin
 ```
