@@ -1815,6 +1815,46 @@ class TokenizedDatasetTests(unittest.TestCase):
         # tokenizer.json is stored inline, so this loads with no hub access.
         self.assertIn("hello", saved["tokenizer_json"])
 
+    def test_hub_tokenizer_supports_the_loader_interface(self):
+        # loader.py:193 calls unknown_chars() on every prompt; the wrapper
+        # lacking it crashed the chat loop with an AttributeError.
+        try:
+            from tokenizers import Tokenizer
+            from tokenizers.models import WordLevel
+        except ImportError:
+            self.skipTest("tokenizers is not installed")
+        raw = Tokenizer(WordLevel({"hello": 0}, unk_token="hello"))
+        tok = hf_data.HubTokenizer(raw, "x")
+        for method in ("encode", "decode", "vocab_size", "unknown_chars"):
+            self.assertTrue(
+                hasattr(tok, method), f"loader needs .{method} on the tokenizer"
+            )
+        # Known text is fully representable; empty input must not raise.
+        self.assertEqual(tok.unknown_chars(""), [])
+        self.assertTrue(hasattr(tok, "to_dict") and hasattr(tok, "from_dict"))
+
+    def test_hub_tokenizer_unknown_chars_is_lossless_for_byte_level(self):
+        # A byte-level vocabulary covers all input, so nothing is "unknown".
+        try:
+            from tokenizers import Tokenizer, models, pre_tokenizers, trainers
+            from tokenizers.decoders import ByteLevel as ByteLevelDecoder
+        except ImportError:
+            self.skipTest("tokenizers is not installed")
+        raw = Tokenizer(models.BPE(unk_token=None))
+        raw.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        raw.decoder = ByteLevelDecoder()
+        raw.train_from_iterator(
+            ["hello world there " * 40],
+            trainers.BpeTrainer(
+                vocab_size=300,
+                initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+                show_progress=False,
+            ),
+        )
+        tok = hf_data.HubTokenizer(raw, "x")
+        self.assertEqual(tok.unknown_chars("hello there"), [])
+        self.assertEqual(tok.unknown_chars("h\u00e9llo \U0001f642"), [])
+
     def test_eos_id_can_be_overridden(self):
         try:
             from tokenizers import Tokenizer

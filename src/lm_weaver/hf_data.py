@@ -304,6 +304,30 @@ class HubTokenizer:
             [int(i) for i in ids], skip_special_tokens=False
         )
 
+    def unknown_chars(self, text):
+        """Characters in text this vocabulary cannot represent.
+
+        The loader calls this on every prompt to warn about out-of-vocabulary
+        input, so it has to exist. A byte-level BPE covers all 256 bytes so
+        nothing is ever unknown; a word- or token-level vocabulary can hit
+        characters that were never in its alphabet.
+
+        The encoding is lossless if every character survives the round trip,
+        so that is what we test -- one encode/decode rather than a per-char
+        lookup, which would be wrong for multi-character tokens.
+        """
+        if not text:
+            return []
+        try:
+            ids = self.encode(text)
+            if self.decode(ids) == text:
+                return []
+            return sorted({c for c in text if self.decode(self.encode(c)) != c})
+        except Exception:
+            # An unknown token raises instead of silently dropping the text.
+            # Report the characters rather than dying in the chat loop.
+            return sorted(set(text))
+
     def to_dict(self):
         """Serialise the tokenizer *inline* so the checkpoint is self-contained.
 
