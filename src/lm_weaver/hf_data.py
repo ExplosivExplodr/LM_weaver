@@ -243,7 +243,6 @@ def _shard_paths(dataset):
         if str(entry.get("filename", "")).endswith(".parquet")
     ]
 
-
 def load_tokenizer_from_dataset(name):
     """Load the tokenizer that produced `name`'s ids, from its own repository.
 
@@ -262,7 +261,14 @@ def load_tokenizer_from_dataset(name):
             name = candidate
     if os.path.exists(name):
         return tokenizers.Tokenizer.from_file(name)
-    return tokenizers.Tokenizer.from_pretrained(name)
+
+    from huggingface_hub import hf_hub_download
+    tokenizer_path = hf_hub_download(
+        repo_id=name,
+        filename="tokenizer.json",
+        repo_type="dataset",
+    )
+    return tokenizers.Tokenizer.from_file(tokenizer_path)
 
 
 class HubTokenizer:
