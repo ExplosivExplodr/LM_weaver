@@ -25,11 +25,9 @@ elif torch.cuda.is_available():
 else:
     device = "cpu"
 
-# A reply ends at the blank line before the next turn. Stopping here (rather
-# than waiting for "User:") is what prevents the model narrating the next turn:
-# the blank line is reliably produced, the following word is not.
-TURN_BREAK = "\n\n"
-# Kept for prompts that still use the old turn format.
+# A reply ends at the blank line before the next turn, i.e. at "\n\nUser:".
+# A bare blank line is NOT a turn boundary -- a prose model writes one between
+# paragraphs, and generation already stops on STOP_ON via generate(stop_on=...).
 STOP_ON = "\n\nUser:"
 
 
@@ -122,9 +120,12 @@ def reply(model, tokenizer, run_device, history, temperature, top_k, max_new):
                 generated = generated[:cut]
         return generated.strip()
 
-    # Legacy "User:/Bot:" format: cut at the blank line that separates turns,
-    # plus a stray "\n\nUser:" so either shape ends the reply.
-    for marker in (TURN_BREAK, STOP_ON, "User:"):
+    # Legacy "User:/Bot:" format. Only "\n\nUser:" is a real turn boundary: a
+    # blank line alone is not, and it is also what a prose model writes between
+    # paragraphs. Cutting on TURN_BREAK ("\n\n") silently deleted every
+    # paragraph after the first for document-pretrained models like
+    # TinyStories -- the story still looked complete, so the loss went unseen.
+    for marker in (STOP_ON, "User:"):
         stop = generated.find(marker)
         if stop != -1:
             generated = generated[:stop]
@@ -208,7 +209,13 @@ def chat(model, tokenizer, run_device, temperature, top_k, max_new,
                 del turns[drop:drop + 2]
             prompt = render_prompt(turns, think=think)
         else:
-            history += f"User: {user_input}\nBot:"
+            # A base model is an autocomplete: it was trained on raw prose
+            # (--pretrain adds no "User:"/"Bot:" prefixes), so the text is
+            # continued verbatim. Wrapping it in dialogue scaffolding asks the
+            # model to continue from a state it has never seen -- on a
+            # TinyStories model that turns story prose into chat-flavoured
+            # gibberish. Each turn appends, so the model keeps its own output.
+            history += user_input if not history else "\n" + user_input
             prompt = history
 
         response = reply(
@@ -220,7 +227,8 @@ def chat(model, tokenizer, run_device, temperature, top_k, max_new,
                 print(f"  [thinking] {trace}")
             print("Bot: ", end="")
         else:
-            print("Bot: ", end="")
+            # Not "Bot:" -- a base model continues the text, it does not answer.
+            print("...", end="")
         print(response or "(no reply)")
         if is_chat:
             # Store the answer only: the trace is regenerated per turn, and
