@@ -1866,9 +1866,150 @@ class TokenizedDatasetTests(unittest.TestCase):
         self.assertIsNone(hf_data.HubTokenizer(raw, "x").eos_id)
 
 
+class TestResumeState(unittest.TestCase):
+    """The pieces that make --resume and --backup-every correct."""
+
+    def _tiny_model(self):
+        from .model import ModelConfig, ScratchLanguageModel
+        return ScratchLanguageModel(ModelConfig(
+            n_layer=1, n_embd=16, n_head=2, block_size=8, vocab_size=32
+        ))
+
+    def test_resume_step_is_one_past_the_saved_step(self):
+        from .trainer import resume_step
+        self.assertEqual(resume_step({"step": 11}), 12)
+        self.assertEqual(resume_step({"step": 0}), 1)
+        # No state at all means a fresh run.
+        self.assertEqual(resume_step(None), 0)
+        self.assertEqual(resume_step({}), 0)
+
+    def test_backup_path_keeps_the_extension(self):
+        from .trainer import backup_path
+        self.assertEqual(backup_path("run.pth", 14), "run.step14.pth")
+        self.assertEqual(backup_path("/tmp/a/b.pth", 3), "/tmp/a/b.step3.pth")
+        # An extensionless --out still yields a loadable name.
+        self.assertEqual(backup_path("run", 3), "run.step3.pth")
+
+    def test_prune_keeps_the_newest_two_backups(self):
+        from .trainer import backup_path, prune_backups
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "run.pth")
+            for step in (5, 10, 20, 40):
+                open(backup_path(out, step), "w").close()
+            removed = prune_backups(out, keep=2)
+            self.assertEqual(len(removed), 2)
+            survivors = sorted(os.path.basename(p) for p in
+                               os.listdir(tmp))
+            self.assertEqual(survivors, ["run.step20.pth", "run.step40.pth"])
+
+    def test_checkpoint_state_round_trips_under_weights_only(self):
+        # A resume file must load through the same loader as any checkpoint;
+        # torch.load(weights_only=True) silently rejects some Python objects,
+        # so the extra state has to stay tensor/int/float only.
+        from .model import save_checkpoint, load_checkpoint, AppConfig
+        from .trainer import checkpoint_state, restore_optimizer, resume_step
+
+        model = self._tiny_model()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        idx = torch.zeros(2, 8, dtype=torch.long)
+        _, loss = model(idx, idx)
+        loss.backward()
+        optimizer.step()
+
+        class _Tok:
+            def to_dict(self):
+                return {"type": "char", "chars": []}
+
+        state = checkpoint_state(model, optimizer, step=7, best_val=1.5,
+                                 best_step=3)
+        self.assertEqual(resume_step(state), 8)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "r.pth")
+            save_checkpoint(path, model, _Tok(), AppConfig(), extra=state)
+            back = load_checkpoint(path)
+
+        self.assertEqual(back["step"], 7)
+        self.assertIn("torch_rng_state", back)
+        self.assertIn("optimizer_state", back)
+
+        # Restoring must reproduce the moments, not just the weights. Compare
+        # through opt2's own parameter keys: a fresh optimizer is keyed by its
+        # own Parameter objects, not by the originals.
+        fresh = self._tiny_model()
+        fresh.load_state_dict(back["model_state_dict"])
+        opt2 = torch.optim.AdamW(fresh.parameters(), lr=1e-3)
+        restore_optimizer(opt2, back["optimizer_state"])
+        self.assertEqual(len(opt2.state), len(optimizer.state))
+
+        orig = list(optimizer.state.values())
+        restored = list(opt2.state.values())
+        for before, after in zip(orig, restored):
+            self.assertTrue(torch.equal(before["exp_avg"], after["exp_avg"]))
+            self.assertTrue(torch.equal(before["exp_avg_sq"],
+                                        after["exp_avg_sq"]))
+            self.assertEqual(float(after["step"]), float(before["step"]))
+
+
+class TestBackupWriteDoesNotDisturbTraining(unittest.TestCase):
+    """Writing a checkpoint must not change the run it is recording."""
+
+    def test_write_resume_preserves_global_rng(self):
+        from .model import AppConfig, ModelConfig, ScratchLanguageModel
+        from .trainer import _write_resume
+
+        model = ScratchLanguageModel(ModelConfig(
+            n_layer=1, n_embd=16, n_head=2, block_size=8, vocab_size=32
+        ))
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+        class _Tok:
+            def to_dict(self):
+                return {"type": "char", "chars": []}
+
+        torch.manual_seed(0)
+        before = torch.get_rng_state().clone()
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_resume(os.path.join(tmp, "b.pth"), model, _Tok(),
+                          AppConfig(), optimizer, 3, 0.0, 0)
+        after = torch.get_rng_state().clone()
+        # Dropout draws from this RNG, so a disturbed state would make every
+        # subsequent step differ from a run that did not back up.
+        self.assertTrue(torch.equal(before, after))
+
+    def test_resuming_restores_the_dropout_rng(self):
+        from .model import AppConfig, ModelConfig, ScratchLanguageModel, \
+            load_checkpoint
+        from .trainer import _write_resume
+
+        model = ScratchLanguageModel(ModelConfig(
+            n_layer=1, n_embd=16, n_head=2, block_size=8, vocab_size=32
+        ))
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+        class _Tok:
+            def to_dict(self):
+                return {"type": "char", "chars": []}
+
+        torch.manual_seed(1234)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "b.pth")
+            _write_resume(path, model, _Tok(), AppConfig(), optimizer, 3,
+                          0.0, 0)
+            # Draw once after saving: this is the value an uninterrupted run
+            # would use for its first dropout mask after the checkpoint.
+            expected = torch.rand(1).item()
+
+            saved = load_checkpoint(path)
+            torch.manual_seed(9999)  # simulate a fresh interpreter
+            torch.set_rng_state(saved["torch_rng_state"].to("cpu", torch.uint8))
+            self.assertAlmostEqual(torch.rand(1).item(), expected, places=12)
+
+
 def _parser():
     from .trainer import parse_args
     import unittest.mock as mock
+
     def parse(argv):
         with mock.patch.object(sys, "argv", ["trainer"] + argv):
             return parse_args()

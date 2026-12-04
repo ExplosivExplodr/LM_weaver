@@ -19,6 +19,7 @@ from .model import (
     ModelConfig,
     ScratchLanguageModel,
     TiktokenBPETokenizer,
+    load_checkpoint,
     save_checkpoint,
 )
 
@@ -154,6 +155,25 @@ def parse_args():
     train.add_argument("--no-bias", action="store_true", help="disable bias terms")
     train.add_argument("--eval-every", type=int, default=250)
     train.add_argument("--eval-iters", type=int, default=20)
+    train.add_argument("--skip-train-eval", action="store_true",
+                       help="measure validation loss only. The train split costs "
+                            "as much as val and is informational, so on long runs "
+                            "this roughly halves eval overhead")
+
+    ckpt = parser.add_argument_group("checkpointing")
+    ckpt.add_argument("--backup-every", type=int, default=0,
+                      help="write a resumable backup every N steps (0 = off). "
+                           "Backups are <out>.step<N>.pth; the newest two are "
+                           "kept, so a crash mid-write cannot destroy both")
+    ckpt.add_argument("--resume", default=None, metavar="PATH",
+                      help="continue training from a checkpoint or backup, "
+                           "restoring weights, optimizer state and the step "
+                           "counter so the LR schedule picks up where it left "
+                           "off. Keep --steps as the TOTAL budget, not the "
+                           "remainder")
+    ckpt.add_argument("--save-on-interrupt", action="store_true",
+                      help="save a resumable checkpoint on Ctrl+C instead of "
+                           "losing the run")
     train.add_argument("--shuffle-repeats", type=int,
                        help="DEPRECATED, expands the corpus in RAM: use "
                             "--data-repeats instead")
@@ -642,6 +662,88 @@ def get_lr(step, app_config, total_steps):
     return app_config.min_lr + cosine.item() * (app_config.lr - app_config.min_lr)
 
 
+def checkpoint_state(model, optimizer, step, best_val, best_step, generator=None):
+    """The training state that has to survive a restart.
+
+    Model weights alone are not enough to resume: the optimizer's moment
+    estimates carry the run's momentum, and the step counter drives the LR
+    schedule. Restoring weights without the step would silently re-run warmup
+    at full learning rate, which can undo a long run in a few hundred steps.
+
+    Everything here is tensors, ints or floats so that `torch.load(...,
+    weights_only=True)` still accepts the file -- a resume checkpoint is
+    loaded by the same function as any other.
+    """
+    state = {
+        "step": int(step),
+        "best_val": float(best_val),
+        "best_step": int(best_step),
+        # Serialised as a tensor dict: _extra_state is unsupported under
+        # weights_only and silently dropped, losing AdamW's moments.
+        "optimizer_state": optimizer.state_dict(),
+        # The GLOBAL RNG, not just the batch generator. Dropout masks are drawn
+        # from it, so without this a resumed run silently continues with a
+        # different dropout sequence even though weights, optimizer moments and
+        # batch order are all restored exactly. It is also why a checkpoint
+        # write must not disturb global RNG state (see save_checkpoint).
+        "torch_rng_state": torch.get_rng_state(),
+    }
+    if generator is not None:
+        # Preserves the sample order across the restart, so the resumed run
+        # sees the same batches an uninterrupted one would.
+        state["generator_state"] = generator.get_state()
+    return state
+
+
+def restore_optimizer(optimizer, saved_state):
+    """Load AdamW state in place, tolerating an empty/degenerate dict."""
+    if saved_state:
+        optimizer.load_state_dict(saved_state)
+
+
+def resume_step(state):
+    """The step a resumed run should start at (0 when there is no state)."""
+    if not state:
+        return 0
+    return int(state.get("step", 0)) + 1
+
+
+def backup_path(out_path, step):
+    """`run.pth` -> `run.step14.pth`, keeping the last N for safety."""
+    root, ext = os.path.splitext(out_path)
+    return f"{root}.step{step}{ext or '.pth'}"
+
+
+def prune_backups(out_path, keep=2):
+    """Delete all but the `keep` newest backups of `out_path`.
+
+    Two are kept rather than one: if the machine dies *while* writing, the
+    partially written file is the newest and would be useless on its own.
+    """
+    root, ext = os.path.splitext(out_path)
+    ext = ext or ".pth"
+    directory = os.path.dirname(out_path) or "."
+    prefix = os.path.basename(root) + ".step"
+    found = []
+    try:
+        for name in os.listdir(directory):
+            if name.startswith(prefix) and name.endswith(ext):
+                stem = name[len(prefix):-len(ext)]
+                if stem.isdigit():
+                    found.append((int(stem), os.path.join(directory, name)))
+    except OSError:
+        return []
+    found.sort(reverse=True)
+    removed = []
+    for _, path in found[keep:]:
+        try:
+            os.remove(path)
+            removed.append(path)
+        except OSError:
+            pass
+    return removed
+
+
 DEFAULT_VOCAB_SIZE = 32768
 
 
@@ -829,6 +931,61 @@ def _run_text_corpus(args, model_config, app_config):
     return store, n_tokens, model_config, tokenizer
 
 
+def _write_resume(path, model, tokenizer, app_config, optimizer, step,
+                  best_val, best_step, generator=None):
+    """Save everything needed to continue this run, via save_checkpoint.
+
+    Written through the same writer as a normal checkpoint so a backup is a
+    valid model file too -- you can point loader.py at it, and `--resume`
+    reads it with the standard loader.
+    """
+    # save_checkpoint perturbs the GLOBAL torch RNG (touching tensors/moving
+    # them to MPS draws from it). Dropout reads that same RNG, so without this
+    # guard simply *writing a backup* would change every later dropout mask and
+    # make the run diverge from one that did not back up.
+    rng_before = torch.get_rng_state()
+    try:
+        save_checkpoint(
+            path,
+            model,
+            tokenizer,
+            app_config,
+            extra=checkpoint_state(
+                model, optimizer, step, best_val, best_step, generator
+            ),
+        )
+    finally:
+        torch.set_rng_state(rng_before)
+
+
+def _load_resume(path, model, model_config, optimizer):
+    """Restore weights + optimizer state from a checkpoint/backup.
+
+    Returns the saved state dict. The architecture must match: loading a
+    differently shaped model would fail deep inside load_state_dict with a
+    wall of tensor sizes, so check the shape up front and say what differs.
+    """
+    checkpoint = load_checkpoint(path, map_location=device)
+    saved = ModelConfig.from_dict(checkpoint["config"])
+    if saved != model_config:
+        differing = [
+            f"{field}: checkpoint={getattr(saved, field)!r} "
+            f"this run={getattr(model_config, field)!r}"
+            for field in ("n_layer", "n_embd", "n_head", "block_size", "vocab_size")
+            if getattr(saved, field) != getattr(model_config, field)
+        ]
+        raise SystemExit(
+            f"ERROR: {path!r} was built with a different architecture.\n  "
+            + "\n  ".join(differing)
+            + "\nResume with the same --preset / size flags as the original "
+            "run (omit them to reuse the checkpoint's values)."
+        )
+
+    model.load_state_dict(checkpoint["model_state_dict"])
+    restore_optimizer(optimizer, checkpoint.get("optimizer_state"))
+    return checkpoint
+
+
 def _train(args, model_config, app_config, store, n_tokens, tokenizer):
     """Build the model and run the training loop.
 
@@ -869,6 +1026,42 @@ def _train(args, model_config, app_config, store, n_tokens, tokenizer):
     # A single generator keeps the sample order reproducible from --seed.
     batch_generator = torch.Generator().manual_seed(app_config.seed)
 
+    # ------------------------------------------------------------- resuming
+    resume = None
+    start_step = 0
+    best_val, best_step = float("inf"), 0
+    if args.resume:
+        resume = _load_resume(args.resume, model, model_config, optimizer)
+        start_step = resume_step(resume)
+        best_val = resume.get("best_val", float("inf"))
+        best_step = resume.get("best_step", 0)
+        if "torch_rng_state" in resume:
+            # Dropout masks come from the global RNG, so it has to continue
+            # where the checkpoint left off or the resumed run silently trains
+            # with a different dropout sequence. Moved to CPU because
+            # set_rng_state rejects an MPS/CUDA tensor, and torch.load applies
+            # map_location=device to every tensor in the file.
+            torch.set_rng_state(resume["torch_rng_state"].to("cpu", torch.uint8))
+        if "generator_state" in resume:
+            # The RNG state must be a CPU byte tensor: torch.load moves every
+            # tensor to `device`, but Generator.set_state rejects an MPS/CUDA
+            # tensor. Fetched here rather than in _load_resume so the fix is
+            # local to its only use.
+            batch_generator.set_state(
+                resume["generator_state"].to("cpu", torch.uint8)
+            )
+        if start_step >= args.steps:
+            raise SystemExit(
+                f"ERROR: {args.resume!r} is already at step {start_step:,} and "
+                f"--steps is {args.steps:,}.\nRaise --steps above "
+                f"{start_step:,} to keep training, or start a fresh run "
+                "without --resume."
+            )
+        print(
+            f"RESUMED from {args.resume} at step {start_step:,}/{args.steps:,} "
+            f"(best val {best_val:.4f} at step {best_step})"
+        )
+
     def get_batch(split):
         # Reads only the sampled windows out of the memmapped token file: a
         # few hundred KB per batch, whatever the corpus size.
@@ -879,55 +1072,115 @@ def _train(args, model_config, app_config, store, n_tokens, tokenizer):
         return x.to(device), y.to(device)
 
     @torch.no_grad()
-    def estimate_loss(eval_iters):
+    def estimate_loss(eval_iters, include_train=True):
+        """Average loss over `eval_iters` batches.
+
+        Accumulates on the device and calls .item() once per split: a per-batch
+        .item() is a full synchronisation on CUDA, which stalls the pipeline
+        for a number we only ever average. `include_train=False` skips the
+        train split entirely -- it costs as much as val and is reported, not
+        acted on, so on a big run it is often pure overhead.
+        """
         model.eval()
         out = {}
-        for split in ("train", "val"):
-            losses = torch.zeros(eval_iters)
+        splits = ("train", "val") if include_train else ("val",)
+        for split in splits:
+            total = torch.zeros((), device=device)
             for i in range(eval_iters):
                 xb, yb = get_batch(split)
                 _, loss = model(xb, yb)
-                losses[i] = loss.item()
-            out[split] = losses.mean().item()
+                total += loss.detach()
+            out[split] = (total / max(1, eval_iters)).item()
         model.train()
         return out
 
     # ---------------------------------------------------------------- train
-    best_val, best_step = float("inf"), 0
     print("\nSTAGE 2: Trainig started...")
     start = time.time()
-    for step in range(args.steps):
-        # Learning-rate schedule: warmup, then decay toward min_lr.
-        lr = get_lr(step, app_config, args.steps)
-        for group in optimizer.param_groups:
-            group["lr"] = lr
+    interrupted = False
+    for step in range(start_step, args.steps):
+        # The whole body is guarded, not just the update: eval is the slowest
+        # part of a step and a Ctrl+C landing there used to abort the run with
+        # nothing saved, which is exactly when a user is most likely to press it.
+        try:
+            # Learning-rate schedule: warmup, then decay toward min_lr.
+            lr = get_lr(step, app_config, args.steps)
+            for group in optimizer.param_groups:
+                group["lr"] = lr
 
-        xb, yb = get_batch("train")
-        _, loss = model(xb, yb)
+            xb, yb = get_batch("train")
+            _, loss = model(xb, yb)
 
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        if app_config.grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), app_config.grad_clip)
-        optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            if app_config.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(
+                    model.parameters(), app_config.grad_clip
+                )
+            optimizer.step()
 
-        if step % args.eval_every == 0 or step == args.steps - 1:
-            stats = estimate_loss(args.eval_iters)
-            if stats["val"] <= best_val:
-                best_val, best_step = stats["val"], step
-            elapsed = time.time() - start
-            print(
-                f"STEP {step:5d} | LR {lr:.2e} | TRAIN {stats['train']:.4f} "
-                f"| VAL {stats['val']:.4f} | {elapsed:5.1f}s"
-            )
+            if step % args.eval_every == 0 or step == args.steps - 1:
+                stats = estimate_loss(
+                    args.eval_iters, include_train=not args.skip_train_eval
+                )
+                if stats["val"] <= best_val:
+                    best_val, best_step = stats["val"], step
+                elapsed = time.time() - start
+                train_txt = (
+                    f"TRAIN {stats['train']:.4f} | " if "train" in stats else ""
+                )
+                print(
+                    f"STEP {step:5d} | LR {lr:.2e} | {train_txt}"
+                    f"VAL {stats['val']:.4f} | {elapsed:5.1f}s"
+                )
+
+            if args.backup_every and step > 0 and step % args.backup_every == 0:
+                path = backup_path(args.out, step)
+                _write_resume(
+                    path, model, tokenizer, app_config, optimizer, step,
+                    best_val, best_step, batch_generator,
+                )
+                prune_backups(args.out, keep=2)
+                print(f"  backup -> {path}")
+        except KeyboardInterrupt:
+            interrupted = True
+            if args.save_on_interrupt:
+                # The step's update may or may not have been applied, but
+                # restarting at it is always safe: the LR is a pure function of
+                # the step number and batches come from a restored generator,
+                # so replaying step N is idempotent for the schedule.
+                done = step if start_step <= step else start_step
+                _write_resume(
+                    args.out, model, tokenizer, app_config, optimizer,
+                    max(done - 1, start_step - 1), best_val, best_step,
+                    batch_generator,
+                )
+                print(
+                    f"\nINTERRUPTED: saved {args.out} at step {done - 1:,}. "
+                    f"Resume with --resume {args.out} --steps {args.steps}"
+                )
+            else:
+                print(
+                    "\nINTERRUPTED: nothing saved. "
+                    "Next time pass --save-on-interrupt to keep the run."
+                )
+            break
 
     # ---------------------------------------------------------------- save
-    if best_step < args.steps - 1:
+    # An interrupted run stops mid-schedule, so "val rose after step N" is not
+    # evidence of overfitting -- skip the warning in that case.
+    if not interrupted and best_step < args.steps - 1:
         print(
             f"\nWARNING: validation loss was lowest at step {best_step} "
             f"({best_val:.4f}) and rose afterwards -- the model is overfitting.\n"
             "Try more data, a smaller --preset, or fewer --steps."
         )
+
+    if interrupted:
+        # --save-on-interrupt already wrote a resumable checkpoint. Do not
+        # overwrite it with a "final" bundle claiming a full run, and never
+        # crash here on stats that were never measured.
+        return
 
     chosen_name = args.out
     # Keep the interactive rename only when the default name was not overridden.
@@ -943,7 +1196,7 @@ def _train(args, model_config, app_config, store, n_tokens, tokenizer):
         app_config,
         extra={
             "steps": args.steps,
-            "final_train_loss": stats["train"],
+            "final_train_loss": stats.get("train"),
             "final_val_loss": stats["val"],
             "best_val_loss": best_val,
             "best_step": best_step,

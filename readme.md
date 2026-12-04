@@ -192,6 +192,50 @@ Monitor TRAIN and VAL loss as the model learns. VAL loss is measured on the last
 10% of your data, which is never trained on, if it starts rising while TRAIN
 loss keeps falling, the model is overfitting. 
 
+### Surviving a long run (backups, resume, Ctrl+C)
+
+A long run on a big corpus will not finish in one sitting. These three flags
+make it resumable:
+
+```bash
+python3 trainer.py --data corpus.txt --steps 50000 --backup-every 1000
+
+# later, or after a crash / Ctrl+C -- keep --steps as the TOTAL budget
+python3 trainer.py --data corpus.txt --steps 50000 \
+    --out my_lm.pth --resume my_lm.step24000.pth
+
+# or just let Ctrl+C save for you
+python3 trainer.py --data corpus.txt --steps 50000 --save-on-interrupt
+```
+
+* `--backup-every N` writes `<out>.step<N>.pth` every N steps. The newest two
+  are kept, so a crash *while* writing one cannot destroy both.
+* `--resume PATH` restores the weights, the optimizer's momentum, the step
+  counter, the batch order and the dropout RNG. The LR schedule therefore
+  continues instead of restarting warmup.
+* `--save-on-interrupt` writes a resumable checkpoint on Ctrl+C. It works
+  whether the interrupt lands in the training step or in the middle of
+  evaluation.
+
+Two things worth knowing:
+
+* **Keep `--steps` as the total, not the remainder.** The cosine schedule is a
+  function of the step *and* the total, so resuming a 24-step run with
+  `--steps 12` is a different (already fully decayed) schedule.
+* Backups go to the same directory as `--out` and are ordinary checkpoints, so
+  `python3 loader.py my_lm.step24000.pth` works on them too.
+
+### Making evaluation cheaper
+
+Loss is re-measured every `--eval-every` steps over both splits. On a long run
+that is often the single biggest cost after the model itself:
+
+* `--skip-train-eval` measures validation only. The train number is reported,
+  never acted on, and it costs as much as val to compute.
+* `--eval-iters N` lowers the samples behind each number.
+* Raise `--eval-every` -- a curve sampled every 250 of 50,000 steps is mostly
+  noise-free already.
+
 ## 4. Run the Model
 
 ```bash
@@ -627,6 +671,9 @@ so changing defaults in `trainer.py` never breaks an existing model.
 | `chat_format` | present on chat models: template version |
 | `reasoning` | present on chat models: whether `<|think|>` traces were trained |
 | `base_checkpoint` | the base model this chat model was fine-tuned from |
+| `step` | present on backups/interrupt saves: last completed step (`--resume` continues at `step + 1`) |
+| `optimizer_state` | present on backups/interrupt saves: AdamW moments, so a resume keeps its momentum |
+| `torch_rng_state`, `generator_state` | present on backups: dropout and batch-order RNG, so a resume is bit-identical to an uninterrupted run |
 
 A chat checkpoint's `tokenizer` is `{"type": "chat", "base_vocab": N,
 "reasoning": bool, "inner": {...}}`. `inner` is the base tokenizer, so the chat

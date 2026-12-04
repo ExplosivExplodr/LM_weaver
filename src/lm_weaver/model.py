@@ -410,8 +410,12 @@ class ScratchLanguageModel(nn.Module):
         loss = None
         if targets is not None:
             # ignore_index=-1 lets callers mask out target positions.
+            # reshape, not view: token slices come from a mmap-backed store and
+            # can be non-contiguous, which view() rejects (it happened to pass
+            # only on MPS).
             loss = F.cross_entropy(
-                logits.view(B * T, -1), targets.view(B * T), ignore_index=-1
+                logits.reshape(B * T, -1), targets.reshape(B * T),
+                ignore_index=-1,
             )
         return logits, loss
 
