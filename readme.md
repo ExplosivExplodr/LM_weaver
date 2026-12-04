@@ -1,4 +1,4 @@
-This project lets you train your own small language model, export it in pytorch format (.pt/.pth) and learn the basics of how language models work.
+This project lets you train your own small language model, export it in pytorch format (.pt/.pth) and learn the basics of how language models work. Also, you can use it to train bigger-scale models by manually configuring if you have the hardware to do it.
 
 ## 1. Install Dependencies
 
@@ -13,7 +13,8 @@ pip3 install torch inputimeout
 ```
 
 `inputimeout` is optional -- it only adds the 45-second countdown to the save
-prompt. Without it the trainer simply asks for a name and waits.
+prompt. Without it the trainer simply asks for a name and waits. Also it can be
+overriden with --out parameter.
 (NumPy is not required; it only comes in as a transitive dependency of torch.)
 
 ## 2. Add Training Data
